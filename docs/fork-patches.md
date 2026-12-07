@@ -21,13 +21,14 @@
 | `backend/app/indicators/pipeline.py` | 非稀疏防御：按"相邻因子行间隔 ≤3 天"识别伪造密集序列，跳过该 symbol 复权（保 raw 原价） | 同上 0813 事故的读侧兜底 | 中（上游也在改 enriched 计算） | `tests/test_adj_factor_merge_and_defense.py`；核对 `dense` / `_gap` 逻辑仍在 |
 | `backend/app/enriched_generation.py` | `_replace()` 内用 `_replace_with_retry()` 替换 `os.replace`（Windows 目标被读者占用时重试） | Windows 上实时行情/前端读 parquet 时 rename 偶发 `PermissionError`，直接失败会让整轮发布中断 | **高**：上游把该段重构为 `_locked_claim(_replace)`，已合并为「上游结构 + fork 重试」 | `tests/test_enriched_generation_replace_retry.py`；核对 `_replace()` 内是 `_replace_with_retry` 而非裸 `os.replace` |
 | `backend/app/api/data.py` | 新增 `refresh_repo_cache_safely(repo)`：`repo.refresh_cache()` 包 try/except，失败只记日志 | job 终态不能被"刷新失败"带崩；被 pipeline/kline 端点复用 | 低 | 与 pipeline/kline 测试联动 |
-| `backend/app/data_providers/base.py` | 新增 `UpstreamThrottledError` | provider 连续多批空返回时主动中止本轮，区别于"无新增" | 低 | `tests/test_stocksdk_provider.py` 等；核对异常类仍被 provider 抛出 |
+| `backend/app/data_providers/base.py` | 上游把 provider 契约迁到 `packages/tivelo-data`（本文件变为 `sys.modules` 委托 shim）；fork 追加 `UpstreamThrottledError` 并挂到被委托模块 | provider 连续多批空返回时中止本轮，区别于"无新增"；`daily_pipeline`/`stocksdk` 仍按 `app.data_providers.base` 导入 | 低（每次上游改 shim 需重挂） | `tests/test_stocksdk_provider.py`；核对 `UpstreamThrottledError` 仍可导入且 `AssetType` 来自 tivelo |
+| `frontend/src/components/stock-analysis/analysis-chart-model.ts` | 上游新建的纯数据模型；fork 追加 MA 均线：`LevelType` 增 `'ma'`、`LEVEL_GROUPS` 增 MA 组、`MA_DEFS`/`sma()`、`maSeries`/`maCount`、MA 曲线与右侧标签、悬浮命中 | MA5/10/20/60 由前端按收盘价自算（后端 levels 无此项） | **中高**：上游会持续演进该模型 | `analysis-chart-model.test.ts`；核对 `MA_DEFS`/`maSeries` 仍在且 tsc 通过 |
+| `frontend/src/components/stock-analysis/AnalysisKChart.tsx` | 上游改为轻量外壳（模型驱动）；fork 仅在开关按钮接入 MA：计数/禁用态用 `model.maCount` | MA 组无后端点位，需模型提供可用条数 | 中 | tsc + `AnalysisKChart.test.tsx` |
+| `frontend/src/custom/stock-analysis/Page.tsx` | `defaultLevelTypes` 补 `'ma'`（上游把页面拆到 `./Page.tsx`，此处覆盖了组件默认值） | 默认展示 MA 均线 | 低 | tsc + 页面手测 |
 | `frontend/src/lib/api.ts` | `pipelineJob()` 轮询 404 时合成 `failed` 终态（`任务不存在(后端可能已重启…)`） | running 任务只存内存，服务重启后轮询 404 会让各轮询方每秒刷 toast；合成终态后自然停止 | **高**：`api.ts` 是上游最活跃文件之一 | 前端 tsc + 手动验证"重启后端后轮询不再刷屏"；核对 `pipelineJob` 内 `/job not found/` 分支 |
-| `frontend/src/components/stock-analysis/AnalysisKChart.tsx` | 关键价位图增强（默认档位含 `ma` 等） | 个股分析(Beta) 的价位展示 | 中 | tsc；`frontend/src/custom/stock-analysis/extension.tsx` 的 `defaultLevelTypes` |
 | `frontend/src/pages/Dashboard.tsx` | 数据同步卡片显示真实 `fetchError` 文案（不再统一"同步失败,请重试"） | 失败原因可见 | 中 | tsc + 页面手测 |
 | `frontend/src/pages/settings/DataSources.tsx` | 切换 financial provider 后 `invalidateQueries(FINANCIAL_QK.status)` | 否则财务分析页保持"能力不可用"直到刷新过期 | 低 | tsc + 切换数据源手测 |
 | `frontend/index.html` | 首屏前应用 `tf-page-zoom`（localStorage），避免加载后缩放跳变 | 界面缩放设置体验 | 低 | 手测 |
-| `frontend/src/custom/stock-analysis/extension.tsx` | `defaultLevelTypes` 增加 `'ma'`（该文件由上游把旧页 `pages/StockAnalysis.tsx` 重命名而来） | 保留 fork 的默认价位档 | 中 | tsc；注意该文件是"上游文件 + 1 行本地改动" |
 
 ## 二、扩展 / 插件（隔离区 —— 上游不会改这些路径，几乎零冲突）
 
@@ -56,6 +57,8 @@
 | `backend/tests/test_amber_provider.py` | amber 插件 |
 | `backend/tests/test_zzshare_financial_plugin.py` | zzshare 插件 |
 | `backend/tests/test_packaging_spec.py` | 打包 spec 双声明契约（fork 侧只做了行尾空白清理） |
+| `frontend/src/components/stock-analysis/analysis-chart-model.test.ts` | 上游模型单测；fork 补 `ma: []` 夹具（`LevelType` 增 `'ma'` 后必需） |
+| `frontend/src/components/stock-analysis/AnalysisKChart.test.tsx` | 上游组件单测；同上补 `ma` 夹具 |
 
 ## 四、同步后的核对口令
 
