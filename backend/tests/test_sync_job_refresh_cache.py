@@ -30,6 +30,14 @@ class _RepoStub:
     def refresh_cache(self) -> None:
         self.calls.append("refresh_cache")
 
+    def refresh_view(self, name: str, _glob) -> None:
+        # 上游 rebuild_enriched 任务在刷新缓存前会先刷新单个视图
+        self.calls.append(f"refresh_view:{name}")
+
+    def clear_cache(self) -> None:
+        # 上游 rebuild_enriched 的 _reload_memory_cache 会先无条件清空内存
+        self.calls.append("clear_cache")
+
 
 class _QuoteServiceStub:
     def __init__(self) -> None:
