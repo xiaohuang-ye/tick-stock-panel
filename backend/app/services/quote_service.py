@@ -24,18 +24,20 @@
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
-from datetime import date, datetime
+from contextlib import contextmanager, suppress
+from datetime import date, datetime, timedelta
 from datetime import time as dt_time
+from pathlib import Path
 
 import polars as pl
 
 from app.market_time import CN_TZ, cn_now, cn_today
-from app.parquet import scan_daily_parquet
+from app.parquet import parquet_glob, scan_daily_parquet
 from app.polars_guard import guarded_collect
 from app.services.index_const import CORE_INDEX_SYMBOLS
 from app.strategy.intraday_signals import IntradaySignalEvaluator
@@ -78,13 +80,30 @@ logger = logging.getLogger(__name__)
 # 失败由 webhook_adapter 记 WARNING(可见), 但绝不阻塞热路径。
 _WEBHOOK_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="feishu-webhook")
 
+# 系统通知投递专用单线程池 —— 同因隔离。notify_adapter 底层是 subprocess
+# (osascript/notify-send, 每条最长 5s 超时), 在 _poll_loop 上同步逐条执行的话,
+# 告警风暴会让一轮监控评估阻塞数十秒, 拖慢行情拉取与 SSE 推送。
+# 单 worker 保序且限制并发, fire-and-forget。
+_SYSNOTIFY_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sys-notify")
 
-def shutdown_webhook_executor() -> None:
-    """应用关闭时放弃仍在排队的投递并关闭线程池 (lifespan shutdown 调用)。
 
-    不调用则 daemon 工作线程随进程退出, 排队中的 webhook 静默丢失。
+def shutdown_delivery_executors() -> None:
+    """应用关闭时放弃仍在排队的投递并关闭投递线程池 (lifespan shutdown 调用)。
+
+    不调用则 daemon 工作线程随进程退出, 排队中的 webhook/系统通知静默丢失。
     """
     _WEBHOOK_EXECUTOR.shutdown(wait=False, cancel_futures=True)
+    _SYSNOTIFY_EXECUTOR.shutdown(wait=False, cancel_futures=True)
+
+
+def _deliver_system_notify(title: str, body: str) -> None:
+    """在线程池里投递一条系统通知; 异常静默 (与同步路径的容错口径一致)。"""
+    from app.services import notify_adapter
+
+    try:
+        notify_adapter.notify(title, body)
+    except Exception:  # noqa: BLE001
+        logger.debug("系统通知发送异常 (不影响告警主流程)")
 
 
 class QuoteSubscriber:
@@ -98,12 +117,16 @@ class QuoteSubscriber:
 
     def __init__(self, max_alerts: int = 1000, max_reviews: int = 200) -> None:
         self._event = threading.Event()
+        self._async_loop = None
+        self._async_event = None
         self._lock = threading.Lock()
         self._max_alerts = max_alerts
         self._max_reviews = max_reviews
         self._quote_updated = False
         self._strategy_results_updated = False
         self._depth_updated = False
+        self._daily_integrity_updated: bool | None = None
+        self._data_updated: set[str] = set()
         self._alerts: list[dict] = []
         self._reviews: list[str] = []
 
@@ -111,6 +134,29 @@ class QuoteSubscriber:
     def wait(self, timeout: float = 5.0) -> bool:
         """阻塞等待任一通道有新信号。"""
         return self._event.wait(timeout=timeout)
+
+    def _notify(self) -> None:
+        self._event.set()
+        if self._async_loop is not None and not self._async_loop.is_closed():
+            with suppress(RuntimeError):  # The event loop may close during shutdown.
+                self._async_loop.call_soon_threadsafe(self._async_event.set)
+
+    async def wait_async(self, timeout: float = 5.0) -> bool:
+        # One asyncio event per connection avoids occupying a thread for every
+        # idle SSE client. The threading event preserves existing sync consumers.
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            if self._async_loop is not loop:
+                self._async_loop, self._async_event = loop, asyncio.Event()
+            self._async_event.clear()
+            if self._event.is_set():
+                return True
+            event = self._async_event
+        try:
+            await asyncio.wait_for(event.wait(), timeout)
+            return True
+        except TimeoutError:
+            return False
 
     def pop(self) -> dict:
         """原子取走全部待推送内容并复位事件。"""
@@ -122,6 +168,12 @@ class QuoteSubscriber:
                 "alerts": self._alerts,
                 "reviews": self._reviews,
             }
+            if self._daily_integrity_updated is not None:
+                out["daily_integrity_updated"] = self._daily_integrity_updated
+            if self._data_updated:
+                out["data_updated"] = sorted(self._data_updated)
+            self._data_updated.clear()
+            self._daily_integrity_updated = None
             self._quote_updated = False
             self._strategy_results_updated = False
             self._depth_updated = False
@@ -136,14 +188,14 @@ class QuoteSubscriber:
             self._alerts.extend(alerts)
             if len(self._alerts) > self._max_alerts:  # 背压: 丢弃最旧
                 self._alerts = self._alerts[-self._max_alerts:]
-            self._event.set()
+            self._notify()
 
     def push_review(self, event_json: str) -> None:
         with self._lock:
             self._reviews.append(event_json)
             if len(self._reviews) > self._max_reviews:
                 self._reviews = self._reviews[-self._max_reviews:]
-            self._event.set()
+            self._notify()
 
     def clear_alerts(self) -> None:
         with self._lock:
@@ -152,6 +204,8 @@ class QuoteSubscriber:
                 not self._quote_updated
                 and not self._strategy_results_updated
                 and not self._depth_updated
+                and self._daily_integrity_updated is None
+                and not self._data_updated
                 and not self._reviews
             ):
                 self._event.clear()
@@ -159,17 +213,27 @@ class QuoteSubscriber:
     def notify_quote(self) -> None:
         with self._lock:
             self._quote_updated = True
-            self._event.set()
+            self._notify()
+
+    def notify_daily_integrity(self, data_changed: bool) -> None:
+        with self._lock:
+            self._daily_integrity_updated = bool(self._daily_integrity_updated or data_changed)
+            self._notify()
+
+    def notify_data(self, kind: str) -> None:
+        with self._lock:
+            self._data_updated.add(kind)
+            self._notify()
 
     def notify_strategy_results(self) -> None:
         with self._lock:
             self._strategy_results_updated = True
-            self._event.set()
+            self._notify()
 
     def notify_depth(self) -> None:
         with self._lock:
             self._depth_updated = True
-            self._event.set()
+            self._notify()
 
 
 # 落盘节流间隔: last_fetch_ms 仅在进程重启后用于显示"最后获取时间"(运行中读内存值),
@@ -221,6 +285,10 @@ class QuoteService:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        # 生命周期锁: 串行化 start/stop/enable 的 check-then-act。两个并发开关
+        # (双标签页 PUT /preferences + boot_check) 无锁交错会各起一条轮询线程
+        # (双倍拉取配额 + 重复 SSE 广播)。锁内不做 IO (join/偏好读写都在锁外)。
+        self._lifecycle_lock = threading.Lock()
         # 串行化行情拉取: 手动 POST /refresh 与后台轮询线程可能并发调用
         # _fetch_quotes, 两者同时写同一批 parquet/缓存会互相覆盖
         self._fetch_lock = threading.Lock()
@@ -239,6 +307,11 @@ class QuoteService:
         self._repo = None          # 延迟注入, 避免循环导入
         # SSE 订阅者集合: 每个 /stream 连接一个 QuoteSubscriber, 事件广播到所有订阅者
         self._subscribers: set[QuoteSubscriber] = set()
+        # A process identity prevents revision collisions after a server restart.
+        self._stream_id = str(time.time_ns())
+        self._quote_revision = 0
+        self._strategy_revision = 0
+        self._data_revisions = {"daily": 0, "minute": 0}
         self._strategy_monitor = None            # 延迟注入
         self._app_state = None                   # 延迟注入 (FastAPI app.state)
         # 异动边缘规则上次评估时间戳 (秒)。异动快照历史部分有 60s 缓存,
@@ -277,6 +350,9 @@ class QuoteService:
         # prev 不早于本时段开盘时计算
         self._volume_delta: dict[str, tuple[float, float]] = {}
         self._volume_delta_span_s: float = 0.0
+        self._etf_history_cache: tuple[tuple, pl.DataFrame] | None = None
+        from app.services.quote_demand import QuoteDemand
+        self._quote_demand = QuoteDemand()
 
     # ================================================================
     # 生命周期
@@ -284,26 +360,31 @@ class QuoteService:
 
     def start(self, interval: float = 0.0) -> None:
         """启动后台行情轮询线程。"""
-        if self._running:
-            return
         if interval <= 0:
             from app.services import preferences
             interval = preferences.get_realtime_quote_interval()
-        self._interval = self._clamp_interval(interval)
-        self._running = True
-        self._enabled = True
-        self._thread = threading.Thread(target=self._poll_loop, daemon=True)
-        self._thread.start()
+        clamped = self._clamp_interval(interval)
+        with self._lifecycle_lock:
+            if self._running:
+                return
+            self._interval = clamped
+            self._running = True
+            self._enabled = True
+            self._thread = threading.Thread(target=self._poll_loop, daemon=True)
+            self._thread.start()
         self._save_enabled(True)
         logger.info("行情服务已启动, 轮询间隔 %.1fs", self._interval)
 
     def stop(self) -> None:
         """停止后台行情轮询线程。"""
-        self._running = False
-        self._enabled = False
-        if self._thread:
-            self._thread.join(timeout=10)
+        with self._lifecycle_lock:
+            self._running = False
+            self._enabled = False
+            thread = self._thread
             self._thread = None
+        if thread:
+            thread.join(timeout=10)
+        self._etf_history_cache = None
         # 此处不持久化关闭: lifespan shutdown (容器停止/重启) 也调用 stop,
         # 持久化 False 会让每次重启后实时行情都变关闭、需手动再开。
         # 持久化语义归 disable() (用户主动关闭)。
@@ -320,12 +401,14 @@ class QuoteService:
             return False
         self._enabled = True
         self._save_enabled(True)
-        if not self._running:
-            from app.services import preferences
-            self._interval = self._clamp_interval(preferences.get_realtime_quote_interval())
-            self._running = True
-            self._thread = threading.Thread(target=self._poll_loop, daemon=True)
-            self._thread.start()
+        from app.services import preferences
+        interval = self._clamp_interval(preferences.get_realtime_quote_interval())
+        with self._lifecycle_lock:
+            if not self._running:
+                self._interval = interval
+                self._running = True
+                self._thread = threading.Thread(target=self._poll_loop, daemon=True)
+                self._thread.start()
         logger.info("行情服务已启用, 轮询间隔 %.1fs", self._interval)
         return True
 
@@ -394,6 +477,7 @@ class QuoteService:
     def set_repo(self, repo) -> None:
         """注入 KlineRepository, 用于实时落盘。"""
         self._repo = repo
+        self._etf_history_cache = None
 
     def set_app_state(self, app_state) -> None:
         """注入 FastAPI app.state, 用于获取 strategy_monitor 等单例。"""
@@ -432,6 +516,12 @@ class QuoteService:
         with self._lock:
             return list(self._subscribers)
 
+    def stream_versions(self) -> dict:
+        with self._lock:
+            return {"quote": f"{self._stream_id}:{self._quote_revision}",
+                    "strategy": f"{self._stream_id}:{self._strategy_revision}",
+                    "subscribers": len(self._subscribers)}
+
     def _broadcast_quote_updated(self) -> None:
         # 实时行情刷新后清空总览聚合缓存, 使看板 (overview-market) 在 SSE 触发的
         # 重取中拿到最新指数/聚合值。与 _broadcast 同时进行, 与侧栏 /intraday/indices
@@ -440,13 +530,46 @@ class QuoteService:
         from app.api.overview import invalidate_overview_cache
 
         invalidate_overview_cache()
+        with self._lock:
+            self._quote_revision += 1
         for sub in self._snapshot_subscribers():
             sub.notify_quote()
 
     def notify_strategy_results_updated(self) -> None:
         """策略监控完成实时结果更新后调用，仅刷新策略页结果缓存。"""
+        with self._lock:
+            self._strategy_revision += 1
         for sub in self._snapshot_subscribers():
             sub.notify_strategy_results()
+
+    def data_versions(self) -> dict[str, str]:
+        with self._lock:
+            return {kind: f"{self._stream_id}:{version}" for kind, version in self._data_revisions.items()}
+
+    def notify_data_updated(self, kind: str) -> None:
+        if kind not in {"daily", "minute"}:
+            raise ValueError("unknown data kind")
+        with self._lock:
+            self._data_revisions[kind] += 1
+        for sub in self._snapshot_subscribers():
+            sub.notify_data(kind)
+
+    def notify_daily_integrity_updated(self, assets: list[str], *, data_changed: bool) -> None:
+        if data_changed:
+            engine = getattr(self._app_state, "monitor_engine", None) if self._app_state else None
+            affected = set(assets)
+            if "index" in affected:
+                affected.update({"stock", "etf"})
+            if engine is not None:
+                for asset in affected:
+                    engine.invalidate_daily_asset(asset)
+            from app.api.overview import invalidate_overview_cache
+            from app.api.regime import invalidate_regime_cache
+
+            invalidate_overview_cache()
+            invalidate_regime_cache()
+        for sub in self._snapshot_subscribers():
+            sub.notify_daily_integrity(data_changed)
 
     def notify_depth_updated(self) -> None:
         """五档盘口修正完成后调用: 通知 SSE 推送 depth_updated, 触发连板梯队刷新。
@@ -565,6 +688,26 @@ class QuoteService:
             return df.filter(pl.col("symbol").is_in(symbols))
         return df
 
+    def subscribe_quotes(self, client_id: str, symbols: list[str]) -> None:
+        """Register demand only; HTTP readers never start their own market fetch."""
+        self._quote_demand.subscribe(client_id, symbols)
+
+    def unsubscribe_quotes(self, client_id: str) -> None:
+        self._quote_demand.unsubscribe(client_id)
+
+    def _wanted_quotes(self) -> dict[str, set[str]]:
+        result: dict[str, set[str]] = {"stock": set(), "etf": set(), "index": set()}
+        if not self._repo or not getattr(self._repo, "store", None):
+            return result
+        wanted = self._quote_demand.symbols(self._repo.store.data_dir)
+        indices = self._repo.get_index_symbol_set()
+        etf = self._repo.get_etf_instruments()
+        etfs = set(etf["symbol"].to_list()) if not etf.is_empty() and "symbol" in etf.columns else set()
+        for symbol in wanted:
+            asset = "etf" if symbol in etfs else "index" if symbol in indices else "stock"
+            result[asset].add(symbol)
+        return result
+
     def status(self) -> dict:
         """返回行情服务状态。"""
         age = (time.perf_counter() - self._fetch_time) * 1000 if self._fetch_time else -1
@@ -612,7 +755,10 @@ class QuoteService:
     # ================================================================
 
     def _poll_loop(self) -> None:
-        while self._running and self._enabled:
+        # 线程身份检查: stop() 清标志 → 释放锁 → join 前, 另一线程 start() 可能把
+        # _running 置回 True, 老线程只看共享标志会永不退出 (join 超时 + 双轮询)。
+        # _thread 指向新线程/None 时, 老循环在下一轮检查点自行退出。
+        while self._running and self._enabled and self._thread is threading.current_thread():
             try:
                 # 管道/数据修正运行期间临时暂停取数, 防止与管道写同一批 parquet 竞态。
                 # 线程继续存活 + 分片 sleep, resume() 后即时恢复, 无需重启线程。
@@ -681,11 +827,24 @@ class QuoteService:
         """
         self._cleanup_day_scoped_state()
         with self._fetch_lock:
+            if self._paused:
+                return False
+            from app.services import preferences
+
+            demand = tuple((a, tuple(sorted(s))) for a, s in self._wanted_quotes().items())
+            key = (final, final_boundary_ms, preferences.data_source_stamp(), demand)
+            completed = getattr(self, "_last_quote_completed", 0.)
+            if (getattr(self, "_last_quote_key", None) == key
+                    and time.perf_counter() - completed < min(2., self._interval)):
+                return self._last_quote_outcome
             before = self._fetched_at
             if final:
                 logger.info("最终行情同步开始")
             snapshot = self._fetch_full_market_quotes(final_boundary_ms=final_boundary_ms)
             updated = self._fetched_at > before
+            self._last_quote_key = key
+            self._last_quote_outcome = updated
+            self._last_quote_completed = time.perf_counter()
         # 监控评估移出取数锁执行: 评估输入是本轮快照 (daily_df/quote_extra),
         # 离锁执行结果不变; 时序不变式 (enriched 替换后才评估) 仍由调用顺序保证。
         if snapshot is not None:
@@ -702,7 +861,12 @@ class QuoteService:
         """
         from app.services import preferences
 
+        source_stamp = preferences.data_source_stamp()
         provider_name = preferences.get_realtime_data_provider()
+        configured = str(preferences.load().get("realtime_data_provider") or "").strip().lower()
+        if configured and configured != "tickflow" and provider_name == "tickflow":
+            provider_name = configured
+        demand = self._wanted_quotes()
         if provider_name != "tickflow":
             from app.data_providers import custom as custom_sources
             if custom_sources.provider_has_dataset(provider_name, "realtime"):
@@ -711,6 +875,20 @@ class QuoteService:
                     now_ts = time.perf_counter()
                     provider = custom_sources.get_provider(provider_name)
                     records = provider.get_realtime()
+                    partial_assets = set()
+                    fetch_symbols = getattr(provider, "get_realtime_symbols", None)
+                    if callable(fetch_symbols):
+                        received = {r.get("symbol") for r in records}
+                        for asset in ("stock", "etf"):
+                            missing = sorted(demand[asset] - received)
+                            if missing:
+                                try:
+                                    supplement = fetch_symbols(missing, asset_type=asset)
+                                    if supplement:
+                                        records = records + supplement
+                                        partial_assets.add(asset)
+                                except Exception as exc:  # noqa: BLE001 -- no cross-source fallback
+                                    logger.warning("自定义源订阅行情补拉失败，保留已有数据: %s", exc)
                     # 指数补充: A 股快照通常不含指数。插件可选实现
                     # get_realtime_indices(symbols) 用独立端点补拉 (如 fuyao 指数快照);
                     # 未实现的源指数缓存为空, 由日K兜底接管。
@@ -725,6 +903,7 @@ class QuoteService:
                             set(CORE_INDEX_SYMBOLS)
                             | BENCHMARK_INDEX_SYMBOLS
                             | self._collect_monitor_index_symbols()
+                            | demand["index"]
                         )
                         try:
                             fetched_indices = fetch_indices(wanted)
@@ -738,14 +917,19 @@ class QuoteService:
                 except Exception as e:  # noqa: BLE001
                     logger.warning("自定义实时行情拉取失败: %s", e)
                     return
+                if preferences.data_source_stamp() != source_stamp:
+                    logger.info("行情数据源配置已变化，跳过旧轮次发布")
+                    return None
                 return self._process_full_market_records(
                     records,
                     t0=t0,
                     now_ts=now_ts,
                     replace_index_cache=replace_index_cache,
                     final_boundary_ms=final_boundary_ms,
+                    **({"partial_assets": partial_assets} if partial_assets else {}),
                 )
-            # 自定义源未配置 realtime → 回退 TickFlow
+            logger.warning("所选实时数据源不可用或未声明 realtime，保留已有行情")
+            return None
 
         from app.tickflow.client import get_paid_realtime_client
 
@@ -755,6 +939,7 @@ class QuoteService:
             return
         t0 = time.perf_counter()
         now_ts = time.perf_counter()
+        replace_index_cache = True
 
         try:
             from app.services import preferences
@@ -780,17 +965,56 @@ class QuoteService:
             if universes:
                 _u0 = time.perf_counter()
                 logger.info("拉取全市场行情 (universes=%s, SDK超时=30s×重试3)", universes)
-                resp.extend(tf.quotes.get_by_universes(universes=universes) or [])
+                try:
+                    resp.extend(tf.quotes.get_by_universes(universes=universes) or [])
+                except Exception as exc:  # noqa: BLE001 -- preserve targeted demand on universe failure
+                    logger.warning("全市场行情获取失败，本轮尝试已订阅标的: %s", exc)
                 logger.info("全市场行情拉取完成: %d 条 (%.2fs)", len(resp), time.perf_counter() - _u0)
-            # 指数: 固定核心四只 + 偏离值基准指数 + 监控规则标的, 按码显式拉取
+            # Demand supplements the existing universes; a watchlist/detail must not
+            # require enabling a full-market ETF pull, nor issue duplicate stock pulls.
             from app.indicators.pipeline import BENCHMARK_INDEX_SYMBOLS
-            _core_syms = sorted(
-                core_index_symbols | BENCHMARK_INDEX_SYMBOLS | monitor_index_symbols
-            )
+            base_indices = core_index_symbols | BENCHMARK_INDEX_SYMBOLS | monitor_index_symbols
+            _core_syms = sorted(base_indices | demand["index"])
+            partial_assets = set()
+            received = {q.get("symbol") for q in resp}
+            for asset in ("stock", "etf"):
+                missing = demand[asset] - received
+                _core_syms.extend(sorted(missing))
+                if missing:
+                    partial_assets.add(asset)
+            _core_syms = sorted(set(_core_syms))
             if _core_syms:
+                from app.data_providers.capability_set import Cap, CapabilitySet
+                from app.data_providers.rate_limits import (
+                    chunked,
+                    resolve_limit,
+                    sleep_between_batches,
+                )
+
+                capset = getattr(self._app_state, "capabilities", None) if self._app_state else None
+                limit = resolve_limit(capset or CapabilitySet(), Cap.QUOTE_BATCH, default_batch=200)
                 _i0 = time.perf_counter()
-                resp.extend(tf.quotes.get(symbols=_core_syms) or [])
-                logger.info("核心指数行情拉取完成: %d 只 (%.2fs)", len(_core_syms), time.perf_counter() - _i0)
+                failed = False
+                batches = chunked(_core_syms, limit.batch)
+                for i, batch in enumerate(batches):
+                    sleep_between_batches(i, limit.rpm)
+                    try:
+                        resp.extend(tf.quotes.get(symbols=batch) or [])
+                    except Exception as exc:  # noqa: BLE001 -- isolate supplementary failures
+                        logger.warning("订阅行情批次拉取失败，保留已有数据: %s", exc)
+                        failed = True
+                if failed:
+                    received = {q.get("symbol") for q in resp}
+                    missing_core = sorted(base_indices - received)
+                    replace_index_cache = bool(base_indices & received)
+                    for i, batch in enumerate(chunked(missing_core, limit.batch), len(batches)):
+                        sleep_between_batches(i, limit.rpm)
+                        try:
+                            resp.extend(tf.quotes.get(symbols=batch) or [])
+                            replace_index_cache = True
+                        except Exception as core_exc:  # noqa: BLE001
+                            logger.warning("核心指数行情拉取失败，保留上一轮数据: %s", core_exc)
+                logger.info("指数及订阅行情拉取完成: %d 只 (%.2fs)", len(_core_syms), time.perf_counter() - _i0)
         except Exception as e:  # noqa: BLE001
             logger.warning("行情拉取失败 (%.2fs): %s", time.perf_counter() - t0, e)
             return
@@ -831,8 +1055,13 @@ class QuoteService:
                 "session": q.get("session"),
             })
 
+        if preferences.data_source_stamp() != source_stamp:
+            logger.info("行情数据源配置已变化，跳过旧轮次发布")
+            return None
         return self._process_full_market_records(
-            records, t0=t0, now_ts=now_ts, final_boundary_ms=final_boundary_ms
+            records, t0=t0, now_ts=now_ts, final_boundary_ms=final_boundary_ms,
+            **({"partial_assets": partial_assets} if partial_assets else {}),
+            **({"replace_index_cache": False} if not replace_index_cache else {}),
         )
 
     def _process_full_market_records(
@@ -843,6 +1072,7 @@ class QuoteService:
         now_ts: float,
         replace_index_cache: bool = True,
         final_boundary_ms: int | None = None,
+        partial_assets: set[str] | None = None,
     ) -> tuple[pl.DataFrame, pl.DataFrame | None] | None:
         """把全市场 records 写盘并增量计算 enriched。
 
@@ -854,6 +1084,10 @@ class QuoteService:
         all_index_symbols = set(self._repo.get_index_symbol_set()) if self._repo else set()
         core_index_symbols = set(CORE_INDEX_SYMBOLS)
         all_index_symbols.update(core_index_symbols)
+        from app.indicators.pipeline import BENCHMARK_INDEX_SYMBOLS
+
+        all_index_symbols.update(BENCHMARK_INDEX_SYMBOLS)
+        all_index_symbols.update(self._collect_monitor_index_symbols())
         all_etf_symbols = set()
         if self._repo:
             etf_inst = self._repo.get_etf_instruments()
@@ -917,14 +1151,20 @@ class QuoteService:
         daily_df = self._build_daily(stock_records)
         if not daily_df.is_empty() and self._repo:
             try:
-                self._repo.flush_live_daily(daily_df)
+                if partial_assets and "stock" in partial_assets:
+                    self._repo.merge_live_daily_asset("stock", daily_df)
+                else:
+                    self._repo.flush_live_daily(daily_df)
             except Exception as e:  # noqa: BLE001
                 logger.warning("日K写盘失败: %s", e)
 
         etf_daily_df = self._build_daily(etf_records)
         if not etf_daily_df.is_empty() and self._repo:
             try:
-                self._repo.flush_live_daily_asset("etf", etf_daily_df)
+                if partial_assets and "etf" in partial_assets:
+                    self._repo.merge_live_daily_asset("etf", etf_daily_df)
+                else:
+                    self._repo.flush_live_daily_asset("etf", etf_daily_df)
             except Exception as e:  # noqa: BLE001
                 logger.warning("ETF 日K写盘失败: %s", e)
 
@@ -934,9 +1174,11 @@ class QuoteService:
 
         # ---- 增量计算 enriched + 写盘 + 更新缓存 ----
         if not daily_df.is_empty() and self._repo:
-            self._flush_live_enriched(daily_df, quote_extra, asset_type="stock")
+            self._flush_live_enriched(daily_df, quote_extra, asset_type="stock",
+                                      merge=bool(partial_assets and "stock" in partial_assets))
         if not etf_daily_df.is_empty() and self._repo:
-            self._flush_live_enriched(etf_daily_df, etf_quote_extra, asset_type="etf")
+            self._flush_live_enriched(etf_daily_df, etf_quote_extra, asset_type="etf",
+                                      merge=bool(partial_assets and "etf" in partial_assets))
         # ---- 指数: 核心四只每轮已显式拉取, 与股票/ETF 同口径 merge 写盘 ----
         # 不能再门控 has_asset_rules("index"): 默认配置无指数监控规则, 否则
         # 盘中 kline_index_enriched 停在上一交易日, 读侧守卫直接跳过不注入。
@@ -968,7 +1210,7 @@ class QuoteService:
         if not engine:
             return set()
         out: set[str] = set()
-        for _r in list(engine.rules.values()):
+        for _r in list(getattr(engine, "rules", {}).values()):
             if _r.get("enabled", True) and _r.get("asset_type") == "index" and _r.get("scope") == "symbols":
                 out.update(s for s in _r.get("symbols", []) if s)
         return out
@@ -1191,6 +1433,28 @@ class QuoteService:
         return now.weekday() < 5 and (morning or afternoon)
 
     @staticmethod
+    def _is_auction_strategy_window() -> bool:
+        """集合竞价策略评估窗口 (北京时间, 仅工作日)。
+
+        竞价策略 (依赖集合竞价定型盘的 type=strategy 规则) 必须在开盘前出结果,
+        留出决策时间。窗口默认 09:25:30~09:30:00, 可通过系统设置调整 (数据源
+        定型时刻会变: 2026-11 之前 9:24 就有数据, 之后要到 9:25 撮合后才填充)。
+
+        与 _is_continuous_trading 的区别: 那段窗口专供价格类告警, 竞价指示价不是
+        成交价不能用来触发价格告警; 而竞价策略读的是 9:25 定型盘 (撮合结果), 口径正确。
+        """
+        from app.services import preferences
+
+        enabled, start, end = preferences.get_auction_strategy_window()
+        if not enabled:
+            return False
+        now = cn_now()
+        if now.weekday() >= 5:
+            return False
+        clock = now.strftime("%H:%M:%S")
+        return start <= clock < end
+
+    @staticmethod
     def _save_enabled(enabled: bool) -> None:
         from app.services import preferences
         preferences.save({"realtime_quotes_enabled": enabled})
@@ -1202,10 +1466,13 @@ class QuoteService:
     def _evaluate_monitors(self, daily_df: pl.DataFrame, quote_extra: pl.DataFrame | None) -> None:
         """行情更新后评估统一监控规则引擎,并刷新策略结果缓存。"""
         try:
-            # 仅在「交易日 + 连续竞价时段」评估监控 —— 避开集合竞价指示价、盘前/收盘后
-            # 缓冲。轮询窗口(_is_trading_hours)更宽是为盘前预热/收盘捕捉, 但告警不应
-            # 基于这些非连续竞价价格。
-            if not self._is_continuous_trading():
+            # 连续竞价时段正常评估; 集合竞价窗口 (9:25:30~9:30) 额外允许「策略类规则」
+            # 评估 —— 竞价策略读的是 9:25 定型盘 (撮合结果), 不是指示价, 9:26 出结果
+            # 才能给开盘留出决策时间。价格类告警仍只走连续竞价时段, 避免用竞价指示价
+            # 触发止损/突破这类价格事件。
+            auction_strategy_window = self._is_auction_strategy_window()
+            in_continuous = self._is_continuous_trading()
+            if not (in_continuous or auction_strategy_window):
                 return
             # 获取 enriched 数据 (刚算好的)
             enriched_today, enriched_date = self.get_enriched_today()
@@ -1218,7 +1485,11 @@ class QuoteService:
 
             all_alerts: list[dict] = []
             rule_events: list[dict] = []
+            paper_watch_events: list[dict] = []  # 模拟盘合成规则的沙盒信号 (只喂模拟盘)
             engine = None
+            # 集合竞价窗口(9:25:30~9:30)只跑策略类规则: 策略读 9:25 定型盘口径正确,
+            # 价格/信号/板块/异动轮依赖连续竞价行情, 盘前评估会拿指示价误触发。
+            auction_only = auction_strategy_window and not in_continuous
 
             # 通用监控规则评估 (统一引擎: signal/price/market/strategy)
             if self._app_state:
@@ -1241,10 +1512,20 @@ class QuoteService:
                         if engine.has_rule_type("volume_delta"):
                             eval_df = self._inject_volume_delta(eval_df)
                         eval_df = self._inject_intraday_signals(eval_df, engine, "stock")
-                        rule_events = engine.evaluate(eval_df, asset_type="stock")
+                        # 集合竞价窗口内只跑策略类规则: 竞价策略读 9:25 定型盘,
+                        # 而价格/信号类规则若在此刻评估会用竞价指示价触发误报。
+                        if auction_only:
+                            rule_events = engine.evaluate(
+                                eval_df, asset_type="stock",
+                                rule_types=frozenset({"strategy"}),
+                            )
+                        else:
+                            rule_events = engine.evaluate(eval_df, asset_type="stock")
                         if engine.consume_strategy_result_updates():
                             self.notify_strategy_results_updated()
-                    if engine.has_rule_type("sector"):
+                    # 集合竞价窗口只跑策略规则: 板块/异动/日期轮都依赖连续竞价行情,
+                    # 盘前评估没有意义 (且会拿指示价算偏离)。连续竞价内部才走全量轮次。
+                    if not auction_only and engine.has_rule_type("sector"):
                         rule_events += engine.evaluate_sectors(
                             enriched_today if stock_ready else pl.DataFrame(),
                             self.get_index_quotes(),
@@ -1252,7 +1533,7 @@ class QuoteService:
                     # 异动边缘规则轮: 快照 (enriched 偏离列 + 实时叠加) 由
                     # abnormal_moves.build_overview 统一构建, 引擎只做边缘触发判定。
                     # 30s 限频 —— 快照历史部分 60s 缓存, 无需跟行情轮询同频重算。
-                    if engine.has_rule_type("abnormal") and self._repo is not None:
+                    if not auction_only and engine.has_rule_type("abnormal") and self._repo is not None:
                         _now_ts = time.time()
                         if _now_ts - self._abnormal_last_eval >= 30.0:
                             self._abnormal_last_eval = _now_ts
@@ -1267,7 +1548,7 @@ class QuoteService:
                             except Exception as e:  # noqa: BLE001
                                 logger.warning("异动监控规则评估失败 (不影响其他告警): %s", e)
                     # 日期提醒轮: 纯日历、无行情, 已在盘中; 引擎内按天 cooldown 保证每天一次
-                    if engine.has_rule_type("date"):
+                    if not auction_only and engine.has_rule_type("date"):
                         try:
                             rule_events = rule_events + engine.evaluate_date_rules()
                         except Exception as e:  # noqa: BLE001
@@ -1301,6 +1582,12 @@ class QuoteService:
                                 )
                         except Exception as e:  # noqa: BLE001
                             logger.warning("指数监控评估失败 (不影响股票/ETF 告警): %s", e)
+                    # 模拟盘「绑定即评估」的合成规则事件是沙盒信号: 只喂下面的
+                    # 模拟盘钩子, 不进告警流 (留痕/SSE/系统通知/webhook/扩展格式化)。
+                    from app.strategy.paper_watch import is_paper_watch_event
+
+                    paper_watch_events = [ev for ev in rule_events if is_paper_watch_event(ev)]
+                    rule_events = [ev for ev in rule_events if not is_paper_watch_event(ev)]
                     if rule_events:
                         rule_events = self._format_extension_notifications(rule_events)
                         # 落盘到 alerts.jsonl
@@ -1379,8 +1666,9 @@ class QuoteService:
                     for acc_id in paper_trading.list_account_ids(data_dir):
                         paper_events.extend(
                             paper_trading.evaluate_intraday(data_dir, snapshot, account_id=acc_id))
-                        if rule_events:
-                            created = paper_auto.on_rule_events(data_dir, rule_events, account_id=acc_id)
+                        feed = rule_events + paper_watch_events
+                        if feed:
+                            created = paper_auto.on_rule_events(data_dir, feed, account_id=acc_id)
                             paper_events.extend(paper_auto.auto_order_events(created, account_id=acc_id))
                     # 成交/自动跟单下单推送 (V3): 复用监控中心既有管道 —— SSE toast /
                     # 语音 (前端按 source 拼文案) / 系统通知 / alert_store 留痕 /
@@ -1393,7 +1681,8 @@ class QuoteService:
                         except Exception as e:  # noqa: BLE001
                             logger.warning("模拟盘成交留痕失败: %s", e)
                         self._maybe_send_system_notifications(paper_events)
-                        self._maybe_send_paper_webhook(paper_events)
+                        self._maybe_send_paper_webhook(
+                            paper_events, enriched_today, quote_extra)
                 except Exception as e:
                     logger.warning("模拟盘钩子失败 (不影响监控): %s", e)
 
@@ -1741,15 +2030,29 @@ class QuoteService:
         except Exception as e:  # noqa: BLE001
             logger.warning("Webhook 提交异常 (不影响告警主流程): %s", e)
 
-    def _maybe_send_paper_webhook(self, events: list[dict]) -> None:
+    def _maybe_send_paper_webhook(
+        self,
+        events: list[dict],
+        enriched_today: pl.DataFrame | None = None,
+        quote_extra: pl.DataFrame | None = None,
+    ) -> None:
         """模拟盘成交 → 已配置的飞书/企业微信/自定义 Webhook (异步投递, 失败静默)。
 
         与监控规则的按规则勾选不同: 成交事件无规则载体, 渠道地址已配置即投递。
         模拟盘成交低频 (手动 + cooldown 规则), 刷屏风险低。
+
+        正文补全: 事件本身只有 symbol/message/rule_id, 推送里看不出「哪只票、
+        什么策略触发、当时什么价位」。这里用本轮 enriched 快照补名称与涨跌幅、
+        用监控规则补策略名, 让收到的人不用回应用里翻。
         """
         try:
             from app import secrets_store
             from app.services import preferences, webhook_adapter
+
+            # 独立开关: 模拟盘成交不经规则的 webhook_channels 勾选, 只受这个总开关
+            # 控制。关掉它只停模拟盘, 策略告警与竞价推送照常。
+            if not preferences.get_paper_webhook_enabled():
+                return
 
             feishu_url = preferences.get_feishu_webhook_url()
             feishu_secret = preferences.get_feishu_webhook_secret()
@@ -1759,9 +2062,68 @@ class QuoteService:
             if not any((feishu_url, wecom_url, custom_url)):
                 return
 
+            # 名称: symbol → name (维表 memo, 不做 iter_rows 重建)
+            name_map: dict[str, str] = {}
+            if self._app_state is not None:
+                try:
+                    name_map = _monitor_name_map(self._app_state.repo)
+                except Exception as e:  # noqa: BLE001
+                    logger.debug("模拟盘推送取名称失败 (不影响推送): %s", e)
+
+            # 涨跌幅: 优先用本轮实时补充字段, 缺失时用 enriched 的 close/raw_close 兜底
+            pct_map: dict[str, float] = {}
+            if quote_extra is not None and not quote_extra.is_empty() \
+                    and "change_pct" in quote_extra.columns:
+                pct_map = {
+                    str(s): float(v) for s, v in zip(
+                        quote_extra["symbol"].to_list(),
+                        quote_extra["change_pct"].to_list(), strict=False,
+                    ) if v is not None
+                }
+            price_map: dict[str, float] = {}
+            if enriched_today is not None and not enriched_today.is_empty():
+                cols = set(enriched_today.columns)
+                if "close" in cols:
+                    price_map = {
+                        str(s): float(v) for s, v in zip(
+                            enriched_today["symbol"].to_list(),
+                            enriched_today["close"].to_list(), strict=False,
+                        ) if v is not None
+                    }
+
+            # 策略名: rule_id → 监控规则名 (规则里同时有 strategy_id)
+            rule_name_map: dict[str, str] = {}
+            engine = getattr(self._app_state, "monitor_engine", None) if self._app_state else None
+            if engine is not None:
+                for rid, rule in list(getattr(engine, "rules", {}).items()):
+                    label = str(rule.get("name") or "").strip()
+                    if label:
+                        rule_name_map[str(rid)] = label
+
             enqueued = 0
             for ev in events:
-                body = f"{ev.get('symbol', '')} {ev.get('message', '')}".strip()
+                symbol = str(ev.get("symbol") or "")
+                # 优先用事件自带的展示字段 (paper_auto 在触发时已把名称/涨跌/规则名
+                # 带出来, 异步投递时也不会过期); 老事件缺字段时回退到本轮行情快照。
+                name = str(ev.get("name") or "").strip() or name_map.get(symbol, "")
+                message = str(ev.get("message") or "")
+                rule_name = str(ev.get("rule_name") or "").strip()
+                if not rule_name:
+                    rule_name = rule_name_map.get(str(ev.get("rule_id") or ""), "")
+
+                parts = [f"{symbol} {name}".strip() if name else symbol, message]
+                if rule_name:
+                    parts.append(f"策略「{rule_name}」")
+                body = " · ".join(p for p in parts if p)
+                # 现价/涨跌幅 (沿用监控推送同一格式化, 避免两套口径)
+                body = _body_with_quote(body, {
+                    "price": ev.get("price") if ev.get("price") is not None else price_map.get(symbol),
+                    "change_pct": (
+                        ev.get("change_pct") if ev.get("change_pct") is not None
+                        else pct_map.get(symbol)
+                    ),
+                })
+
                 if feishu_url:
                     _WEBHOOK_EXECUTOR.submit(
                         webhook_adapter.send_feishu, feishu_url, "模拟盘成交", body, feishu_secret)
@@ -1785,9 +2147,10 @@ class QuoteService:
         - 开关开启: 逐条发系统通知; 失败静默, 不阻断主流程
         - 去重: 复用 MonitorRuleEngine 的 cooldown, 此处不重复去重
         - 批量策略事件 (symbol="") 聚合为一条通知, 避免刷屏
+        - 投递在专用线程池执行 (subprocess 每条最长 5s), 不阻塞行情轮询线程
         """
         try:
-            from app.services import notify_adapter, preferences
+            from app.services import preferences
 
             if not preferences.get_system_notify_enabled():
                 return
@@ -1810,7 +2173,7 @@ class QuoteService:
                 body = _body_with_quote(body, ev)
 
                 title = f"TickFlow · {source_label}"
-                notify_adapter.notify(title, body)
+                _SYSNOTIFY_EXECUTOR.submit(_deliver_system_notify, title, body)
         except Exception as e:  # noqa: BLE001
             logger.debug("系统通知发送异常 (不影响告警主流程): %s", e)
 
@@ -1822,6 +2185,45 @@ class QuoteService:
     # ================================================================
     # enriched 增量计算
     # ================================================================
+
+    @staticmethod
+    def _etf_history_files(root: Path, today: date) -> tuple:
+        # Daily storage uses date partitions. Probe only the existing 150-day
+        # warmup horizon, so old years and today's repeated writes cost no scan.
+        files = []
+        for offset in range(150, 0, -1):
+            folder = root / f"date={today - timedelta(days=offset)}"
+            for path in sorted(folder.glob("*.parquet")):
+                try:
+                    stat = path.stat()
+                except FileNotFoundError:
+                    continue
+                files.append((str(path), stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino))
+        return tuple(files)
+
+    def _etf_live_history(self, today: date, columns: list[str]) -> pl.DataFrame | None:
+        root = self._repo.store.data_dir / "kline_etf_daily"
+        files = self._etf_history_files(root, today)
+        if not files:
+            self._etf_history_cache = None
+            return None  # Preserve the original empty-history fallback.
+        key = (str(root), today, files)
+        cached = self._etf_history_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        frame = guarded_collect(
+            scan_daily_parquet([entry[0] for entry in files], glob=False)
+            .select(columns)
+            .filter((pl.col("date") >= today - timedelta(days=150)) & (pl.col("date") != today))
+            .sort(["symbol", "date"]),
+            priority="background",
+        )
+        # A bounded immutable input cache only: formulas, adjustment factors and
+        # signals are still evaluated on each tick by the original pipeline.
+        self._etf_history_cache = None
+        if frame.estimated_size() <= 64 * 1024**2 and files == self._etf_history_files(root, today):
+            self._etf_history_cache = (key, frame)
+        return frame
 
     def _flush_live_enriched(self, daily_df: pl.DataFrame, quote_extra: pl.DataFrame = None, asset_type: str = "stock", merge: bool = False) -> None:
         """增量计算今天的 enriched: 用昨天的递推状态 + 今天 OHLCV → 只算今天 5500 行。
@@ -1880,22 +2282,25 @@ class QuoteService:
                 from datetime import timedelta
 
                 from app.indicators.pipeline import compute_enriched
-                from app.tickflow.repository import _live_agg_window_start
+                from app.repository import _live_agg_window_start
 
                 logger.info("enriched 全量计算 (live_agg=%s, 上次日期=%s)",
                             "ok" if not live_agg.is_empty() else "空", prev_date)
 
                 cutoff = today - timedelta(days=90)
                 table = {"etf": "kline_etf_daily", "index": "kline_index_daily"}.get(asset_type, "kline_daily")
-                daily_glob = str(self._repo.store.data_dir / table / "**" / "*.parquet")
+                daily_glob = parquet_glob(self._repo.store.data_dir / table)
                 ohlcv_cols = ["symbol", "date", "open", "high", "low", "close", "volume", "amount", "quote_ts"]
-                hist_df = guarded_collect(
-                    scan_daily_parquet(daily_glob)
-                    # 多读一段自然日, 再按交易日计数确定窗口起点 (长假前后 90 个自然日不足 60 个交易日)
-                    .filter(pl.col("date") >= cutoff - timedelta(days=60))
-                    .sort(["symbol", "date"]),
-                    priority="background",
-                )
+                hist_df = self._etf_live_history(today, ohlcv_cols) if asset_type == "etf" else None
+                if hist_df is None:
+                    hist_df = guarded_collect(
+                        scan_daily_parquet(daily_glob)
+                        # 多读一段自然日, 再按交易日计数确定窗口起点 (长假前后 90 个自然日不足 60 个交易日)
+                        .filter(pl.col("date") >= cutoff - timedelta(days=60))
+                        .select(ohlcv_cols)
+                        .sort(["symbol", "date"]),
+                        priority="background",
+                    )
                 if hist_df.is_empty():
                     return
 
@@ -1913,9 +2318,14 @@ class QuoteService:
                 factors = pl.DataFrame()
                 if factor_path and factor_path.exists():
                     try:
-                        factors = pl.read_parquet(factor_path)
-                    except Exception:
-                        pass
+                        factors = pl.read_parquet(factor_path, glob=False)
+                    except Exception as e:  # noqa: BLE001
+                        # fail-visible: 复权因子读失败继续算会让本轮 enriched 以
+                        # 不复权口径落盘并进缓存, 后续增量轮以此为基准 — 必须留痕
+                        logger.warning(
+                            "%s 复权因子读取失败, 本轮 enriched 退化为不复权口径: %s",
+                            asset_type, e,
+                        )
                 instruments = self._repo.get_instruments() if asset_type == "stock" else None
 
                 enriched_full = compute_enriched(

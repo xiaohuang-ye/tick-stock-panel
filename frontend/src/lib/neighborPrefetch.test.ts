@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
-import { test } from 'node:test'
+import { test } from 'vitest'
 import { QueryClient, QueryObserver } from '@tanstack/react-query'
-import { scheduleNeighborPrefetch } from './neighborPrefetch.ts'
+import { scheduleNeighborPrefetch } from './neighborPrefetch'
 
 const tick = () => new Promise(resolve => setTimeout(resolve, 10))
 function deferred() {
@@ -102,5 +102,19 @@ test('prefetch reuses a fresh cache entry without another network request', asyn
     await tick(); await tick()
     assert.equal(completed, true)
     assert.equal(requests, 0)
+  } finally { stop(); client.clear() }
+})
+
+test('delayMs postpones initial prefetch so debounced foreground work can claim priority', async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } })
+  const calls: string[] = []
+  const stop = scheduleNeighborPrefetch(client, 'current', [
+    async () => { calls.push('delayed') },
+  ], 40)
+  try {
+    await tick()
+    assert.deepEqual(calls, [])
+    await new Promise(resolve => setTimeout(resolve, 60))
+    assert.deepEqual(calls, ['delayed'])
   } finally { stop(); client.clear() }
 })

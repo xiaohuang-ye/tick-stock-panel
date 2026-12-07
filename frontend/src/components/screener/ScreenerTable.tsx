@@ -11,11 +11,14 @@ import type { KlineRow, MinuteKlineRow } from '@/lib/api'
 import { fmtPrice, formatExtNumber } from '@/lib/format'
 import type { ColumnConfig } from '@/lib/screener-columns'
 import { getSignals, signalCls } from '@/lib/stock-table'
-import { boardTag, renderBuiltinDataCell } from '@/components/stock-table/primitives'
-import { resolveCandleConfig, resolveIntradayConfig } from '@/lib/list-columns'
+import { boardTag, renderBuiltinDataCell, renderComputedCell } from '@/components/stock-table/primitives'
+import { resolveCandleConfig, resolveIntradayConfig, resolveChartLink } from '@/lib/list-columns'
+import { resolveDisplayValue, displayToneClass } from '@/lib/column-display'
 import { MiniCandlestick } from '@/components/stock-table/MiniCandlestick'
+import { useTheme } from '@/lib/theme'
 import { MiniIntraday, type MiniIntradayYMode, type MiniIntradayAuctionSeries } from '@/components/stock-table/MiniIntraday'
 import { boardLimitRate } from '@/lib/price-limit'
+import { EMPTY_ROWS } from '@/lib/series-identity'
 import { StockDataTable, type SortState } from '@/components/stock-table/StockDataTable'
 import { WatchlistAddMenu } from '@/components/WatchlistAddMenu'
 import {
@@ -40,11 +43,13 @@ interface ScreenerTableProps {
   watchlistPending: boolean
   /** symbol → 日k 数据，仅当启用日k列时传入 */
   klineData?: Record<string, KlineRow[]>
+  historicalCandleDate?: string
   /** 日k蜡烛图是否显示（表头眼睛开关） */
   dailyKChartVisible?: boolean
   onToggleDailyKChart?: () => void
   /** symbol → 分时数据，仅当启用分时列时传入 */
   minuteData?: Record<string, MinuteKlineRow[]>
+  minuteEmptyLabel?: (symbol: string) => string
   /** 分时图是否显示（表头眼睛开关） */
   intradayChartVisible?: boolean
   onToggleIntradayChart?: () => void
@@ -146,6 +151,9 @@ function renderExtValue(
 ): ReactNode {
   if (val == null || Number.isNaN(val)) return <span className="text-muted">—</span>
   if (typeof val === 'number') {
+    // 列配置了显示规则 (表达式/着色): 按规则变换并着色, 优先于下方的数字格式
+    const ruled = resolveDisplayValue(val, col)
+    if (ruled) return <span className={`tabular-nums ${displayToneClass(ruled.tone)}`}>{ruled.text}</span>
     // 数字格式化: 千分位 + 单位换算 + 小数位(由列配置控制)
     const cfg = col.extDisplay
     const hasNumFmt = cfg?.thousandSeparator || (cfg?.unitConvert && cfg.unitConvert !== 'none')
@@ -173,8 +181,8 @@ function renderExtValue(
 export function ScreenerTable({
   rows, columns, strategyIdToName, symbolStrategyMap, activeStrategy,
   watchlistSet, onPreview, onAddToWatchlist, onRemoveFromWatchlist, watchlistPending, klineData = {},
-  dailyKChartVisible = true, onToggleDailyKChart,
-  minuteData = {}, intradayChartVisible = true, onToggleIntradayChart,
+  dailyKChartVisible = true, onToggleDailyKChart, historicalCandleDate,
+  minuteData = {}, minuteEmptyLabel, intradayChartVisible = true, onToggleIntradayChart,
   intradayAutoRefresh = false, onRefreshIntraday, intradayRefreshing = false,
   intradayYMode = 'adaptive', onToggleIntradayYMode, assetType = 'stock',
   strategyTagsExpanded = false, onToggleStrategyTags,
@@ -183,16 +191,22 @@ export function ScreenerTable({
   const [expandedCells, setExpandedCells] = useState<Set<string>>(new Set())
   const [dimensionTarget, setDimensionTarget] = useState<DimensionMembersTarget | null>(null)
 
-  // 日k列渲染尺寸（按眼睛开关取开启/收起尺寸）
+  // 日k / 分时联动配置（唯一副本存于分时列 intradayConfig.link, 隐藏列也可读）
+  const chartLink = resolveChartLink(columns)
+  // 日k列渲染尺寸（按眼睛开关取开启/收起尺寸; link 生效时展开高度/量带用联动值）
   const candleCol = columns.find(c => c.source.type === 'builtin' && c.source.key === 'candle' && c.visible)
-  const candleResolved = resolveCandleConfig(candleCol?.candleConfig)
+  const candleResolved = resolveCandleConfig(candleCol?.candleConfig, chartLink)
   const candleSize = dailyKChartVisible
     ? { width: candleResolved.enabledWidth, height: candleResolved.enabledHeight }
     : { width: candleResolved.disabledWidth, height: candleResolved.disabledHeight }
+  // 量带只在展开态传入: 收起态保持现状 (逐像素一致), candleSize 仍只含 width/height
+  const candleVolume = dailyKChartVisible && candleResolved.volume
+  const theme = useTheme()
+  const eventTheme = dailyKChartVisible && candleResolved.eventColors ? theme : undefined
 
   // 分时列渲染尺寸（开启用配置宽高，收起用 40×40 占位，与自选页一致）
   const intradayCol = columns.find(c => c.source.type === 'builtin' && c.source.key === 'intraday' && c.visible)
-  const intradayResolved = resolveIntradayConfig(intradayCol?.intradayConfig)
+  const intradayResolved = resolveIntradayConfig(intradayCol?.intradayConfig, chartLink)
   const intradaySize = intradayChartVisible
     ? { width: intradayResolved.width, height: intradayResolved.height }
     : { width: 40, height: 40 }
@@ -220,6 +234,10 @@ export function ScreenerTable({
   }
 
   const renderCell = (r: any, col: ColumnConfig): ReactNode => {
+    // 合成列: 按模板拼接引用列的显示值
+    if (col.source.type === 'computed') {
+      return renderComputedCell(r, col, columns)
+    }
     // ext 列
     if (col.source.type === 'ext') {
       const { configId, fieldName } = col.source
@@ -376,7 +394,7 @@ export function ScreenerTable({
         )
       }
       case 'candle': {
-        const candleRows = klineData[r.symbol] ?? []
+        const candleRows = klineData[r.symbol] ?? EMPTY_ROWS
         // 锁定列宽与行高：minWidth=maxWidth 防止 kline 加载前后整列宽度跳动（闪烁）
         // padding/宽度与自选页一致（width+4 留内边距余量）
         return (
@@ -385,12 +403,14 @@ export function ScreenerTable({
             className="pl-2 pr-3 py-1.5"
             style={{ width: candleSize.width + 4, minWidth: candleSize.width + 4, maxWidth: candleSize.width + 4, height: candleSize.height }}
           >
-            <MiniCandlestick rows={candleRows} width={candleSize.width} height={candleSize.height} />
+            {dailyKChartVisible && historicalCandleDate && candleRows.at(-1)?.date !== historicalCandleDate
+              ? <span className="block text-center text-[11px] text-muted">当日暂无日 K</span>
+              : <MiniCandlestick rows={candleRows} width={candleSize.width} height={candleSize.height} volume={candleVolume} eventTheme={eventTheme} />}
           </td>
         )
       }
       case 'intraday': {
-        const rows: MinuteKlineRow[] = minuteData[r.symbol] ?? []
+        const rows: MinuteKlineRow[] = minuteData[r.symbol] ?? EMPTY_ROWS
         const iw = intradaySize.width
         const ih = intradaySize.height
         // border-l 与自选页一致：当日k/分时相邻时提供视觉分隔
@@ -401,7 +421,9 @@ export function ScreenerTable({
             style={{ width: iw + 4, minWidth: iw + 4, maxWidth: iw + 4, height: ih }}
           >
             <div className="flex items-center justify-center">
-              {intradayChartVisible
+              {intradayChartVisible && minuteEmptyLabel && rows.length < 2 && !auctionData[r.symbol]?.price?.length
+                ? <span className="text-[11px] text-muted">{rows.length === 1 ? '当日仅 1 根分时' : minuteEmptyLabel(r.symbol)}</span>
+                : intradayChartVisible
                 ? <MiniIntraday
                     rows={rows}
                     prevClose={r.prev_close}
@@ -421,7 +443,7 @@ export function ScreenerTable({
       }
       default:
         // 纯数据列 → 共享原语
-        return renderBuiltinDataCell(r, col)
+        return renderBuiltinDataCell(r, col, assetType)
     }
   }
 

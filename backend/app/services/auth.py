@@ -7,7 +7,7 @@
   - 存储: data/user_data/auth.json (chmod 0600), 仿 secrets_store 模式。
 
 安全要点:
-  - 设密码接口必须限制本机/内网(见 auth router), 防黑客抢占域名抢先设密码。
+  - 首次设密码接口必须限制本机回环(见 auth router), 防黑客抢占域名抢先设密码。
   - 登录限流: 错5次锁5分钟(见 auth router 内存计数)。
   - 单密码, 不做多用户(避免重构全项目数据层)。
 """
@@ -34,7 +34,7 @@ _TOKEN_BYTES = 32
 # 会话有效期: 30 天(自托管单用户, 长一点减少重登频率)
 SESSION_TTL = 30 * 24 * 3600
 
-_lock = threading.Lock()
+_lock = threading.RLock()
 # 内存中的有效会话: { token: expire_ts }。进程重启后从磁盘恢复。
 _sessions: dict[str, float] = {}
 
@@ -90,6 +90,17 @@ def _verify_password(password: str, salt_hex: str, hash_hex: str) -> bool:
 # 密码管理
 # ================================================================
 
+def invalidate_runtime_caches() -> None:
+    """auth.json 被外部写入后 (配置备份导入) 失效进程内缓存。
+
+    密码判定缓存 + 会话内存态都基于旧文件; 导入覆盖后必须重读,
+    否则新设备恢复的密码/会话在本进程内不可见。
+    """
+    global _configured_cache
+    _configured_cache = None
+    _restore_sessions()
+
+
 def is_configured() -> bool:
     """是否已设置访问密码 (带缓存)。
 
@@ -121,6 +132,15 @@ def set_password(password: str) -> None:
     logger.info("access password set")
 
 
+def initialize_password(password: str) -> bool:
+    """Only the first setup in this server process can initialize the password."""
+    with _lock:
+        if _load().get("password_hash"):
+            return False
+        set_password(password)
+        return True
+
+
 def bootstrap_from_env() -> bool:
     """首次初始化: 若环境变量 AUTH_PASSWORD 已配置且尚未设过密码, 则用它设密码。
 
@@ -144,11 +164,9 @@ def bootstrap_from_env() -> bool:
             pwd = raw_pwd.strip()
     if not pwd:
         return False
-    if is_configured():
-        # 已设过密码, 不覆盖 (避免环境变量反复重置用户在 UI 改的密码)
-        return False
     try:
-        set_password(pwd)
+        if not initialize_password(pwd):
+            return False
         logger.info("access password bootstrapped from AUTH_PASSWORD env (one-time)")
         return True
     except ValueError as e:

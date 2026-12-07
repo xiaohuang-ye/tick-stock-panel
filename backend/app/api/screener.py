@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import glob as _glob
 import logging
 import math
@@ -10,20 +11,33 @@ import re
 import time
 from dataclasses import asdict, replace
 from datetime import date, datetime
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 
 from app.config import settings
-from app.db_safe import is_valid_ext_ident, quote_ident
-from app.services import strategy_cache, strategy_run_queue
+from app.db_safe import quote_ident
+from app.market_time import cn_today
+from app.price_limits import daily_candle_events
+from app.repository import enriched_partition_dates
+from app.services import screener_work, strategy_cache, strategy_pool, strategy_run_queue
+from app.services.daily_health import DailyIntegrityError
 from app.services.screener import ScreenerService
+from app.services.shared_work import WorkBusyError
+from app.services.trading_day import announced_weekday_closures
 from app.strategy import config as strategy_config
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/screener", tags=["screener"])
+
+
+def _admit_submission(request: Request) -> None:
+    from app.api.auth import COOKIE_NAME
+    from app.services.workload import admit_request
+
+    admit_request(request, COOKIE_NAME)
 
 
 class CustomRequest(BaseModel):
@@ -43,6 +57,7 @@ class PresetRequest(BaseModel):
     ext_columns: Optional[str] = None
     asset_type: str = "stock"
     timeframe: str = "1d"
+    ensure: bool = False
 
 
 def _safe(result_dict: dict) -> dict:
@@ -110,7 +125,7 @@ def _safe_ext_value(value: Any) -> Any:
 # parquet 被重写 (mtime 变化) 时自动失效重算。仅缓存基于 config 的快照/时序路径,
 # 无 config 的 DuckDB view 回退路径不缓存 (少见)。
 # 键含目标日期: 同一扩展列的「结果日分区」与「最新分区」是两个独立映射, 不可混用。
-_ext_value_map_cache: dict[tuple[str, str, str], tuple[Any, dict[str, Any]]] = {}
+_ext_value_map_cache: dict[tuple[str, str, str, str, bool], tuple[Any, dict[str, Any]]] = {}
 
 
 def _ext_parquet_signature(cfg, data_dir) -> Optional[tuple]:
@@ -136,7 +151,7 @@ def _load_ext_value_maps(
 
     as_of 给定时, timeseries 扩展表按该日期的分区取值 —— 与策略结果同日,
     保证「结果里展示的扩展值(如人气)」与「策略过滤时实际使用的值」同一口径;
-    该日期无分区 (扩展表上线前的历史日期等) 时回退最新分区。
+    该日期无分区时返回空值。单快照表只能还原保存快照当天的值。
     as_of=None 维持"当前值"语义 (自选/个股详情/告警等实时场景), 取最新分区。
 
     基于 config 的路径按 parquet 文件 mtime 签名 memoize, 文件未变时跳过磁盘重读。
@@ -156,11 +171,14 @@ def _load_ext_value_maps(
     configs = {c.id: c for c in ext_store.load_all()}
     value_maps: dict[str, dict[str, Any]] = {}
     want_date = str(as_of) if as_of else None
+    historical = want_date is not None and want_date < cn_today().isoformat()
 
     for config_id, field_name, at in ext_specs:
         out_col = f"{config_id}__{field_name}"
+        if want_date:
+            value_maps[out_col] = {}
         cfg = configs.get(config_id)
-        cache_key = (config_id, field_name, want_date or "", at or "")
+        cache_key = (config_id, field_name, want_date or "", at or "", historical)
         sig = _ext_parquet_signature(cfg, data_dir) if cfg else None
         try:
             if cfg:
@@ -172,13 +190,13 @@ def _load_ext_value_maps(
                 if want_date and cfg.mode == "timeseries":
                     # 与结果同日的历史分区: 展示口径 == 过滤口径
                     ext_df, _ = _read_ext_dataframe(cfg, data_dir, snapshot_date=want_date)
-                    if ext_df.is_empty():
-                        # 该日期无分区 → 回退最新, 避免整列空白
-                        ext_df, _ = _read_ext_dataframe(cfg, data_dir)
                 else:
-                    # 时序扩展表默认只取最新分区，避免历史分区把同一 symbol JOIN 放大。
-                    ext_df, _ = _read_ext_dataframe(cfg, data_dir)
+                    ext_df, snapshot_time = _read_ext_dataframe(cfg, data_dir)
+                    if historical and cfg.mode == "snapshot" and (snapshot_time or "")[:10] != want_date:
+                        continue
             else:
+                if historical:
+                    continue  # 旧版数据库视图没有可核实的快照日期
                 view_name = f"ext_{config_id}"
                 ext_df = pl.from_arrow(db.query(
                     f"SELECT symbol, {quote_ident(field_name)} FROM {view_name}"
@@ -222,7 +240,7 @@ def _maps_for_date(
     maps_by_date: dict[Optional[str], dict[str, dict[str, Any]]], date
 ) -> dict[str, dict[str, Any]]:
     key = str(date) if date else None
-    return maps_by_date.get(key) or maps_by_date.get(None) or {}
+    return maps_by_date.get(key, {})
 
 
 def _row_with_ext(row: dict, ext_values: dict[str, dict[str, Any]], symbol: Optional[str] = None) -> dict:
@@ -273,7 +291,7 @@ def _cache_payload_with_ext(
             if not isinstance(sym_map, dict):
                 continue
             enriched_ever[sid] = {
-                sym: _row_with_ext(row, _maps_for_date(maps_by_date, row.get("date")), symbol=sym)
+                sym: _row_with_ext(row, _maps_for_date(maps_by_date, row.get("date") or cached.get("as_of")), symbol=sym)
                 for sym, row in sym_map.items()
                 if isinstance(row, dict)
             }
@@ -297,7 +315,9 @@ _LIVE_QUOTE_FIELDS: tuple[str, ...] = (
 )
 
 
-def _live_quote_overlay(repo) -> tuple[dict[str, dict[str, Any]], str | None]:
+def _live_quote_overlay(
+    repo, include_events: bool = False, as_of: date | None = None,
+) -> tuple[dict[str, dict[str, Any]], str | None]:
     """当前实时 enriched 快照的展示字段: ({symbol: row}, 日期字符串)。
 
     缓存为空 (启动预热中) 或 repo 不支持该接口时返回空映射, 调用方原样返回
@@ -313,12 +333,15 @@ def _live_quote_overlay(repo) -> tuple[dict[str, dict[str, Any]], str | None]:
         return {}, None
     if frame is None or frame.is_empty() or cache_date is None:
         return {}, None
+    if as_of is not None and str(cache_date) != as_of.isoformat():
+        return {}, None
     columns = [c for c in ("symbol", *_LIVE_QUOTE_FIELDS) if c in frame.columns]
     if "symbol" not in columns:
         return {}, None
+    quotes = frame.select(*columns, daily_candle_events(frame, str(cache_date))) if include_events else frame.select(columns)
     return {
         str(row["symbol"]): row
-        for row in frame.select(columns).to_dicts()
+        for row in quotes.to_dicts()
     }, str(cache_date)
 
 
@@ -365,20 +388,20 @@ def _rows_with_live_quotes(
     return merged
 
 
-def _cached_with_live_quotes(request: Request) -> dict:
+def _cached_with_live_quotes(request: Request, include_events: bool = False, as_of: date | None = None) -> dict:
     """盘后缓存 + 监控实时结果 + 当前行情展示字段覆盖。
 
     与 `_cached_with_realtime` 的区别: 后者只覆盖「加入监控的策略」(每轮行情
     重算结果), 未加监控的策略仍显示计算时点价格。这里对所有策略只覆盖价格类
     展示字段, 行情轮询期间列表与详情保持一致。
     """
-    cached = _cached_with_realtime(request)
+    cached = _cached_with_realtime(request, as_of)
     results = cached.get("results") or {}
     ever_rows = cached.get("today_ever_rows")
     if not results and not ever_rows:
         return cached
 
-    overlay, live_date = _live_quote_overlay(request.app.state.repo)
+    overlay, live_date = _live_quote_overlay(request.app.state.repo, include_events, as_of)
     if not overlay:
         return cached
 
@@ -401,7 +424,7 @@ def _cached_with_live_quotes(request: Request) -> dict:
         payload["today_ever_rows"] = {
             sid: (
                 {
-                    symbol: _rows_with_live_quotes([row], overlay, live_date)[0]
+                    symbol: _rows_with_live_quotes([row], overlay, live_date, row.get("date") or cached.get("as_of"))[0]
                     for symbol, row in sym_map.items()
                     if isinstance(row, dict)
                 }
@@ -412,7 +435,7 @@ def _cached_with_live_quotes(request: Request) -> dict:
     return payload
 
 
-def _update_cache_strategy(data_dir, as_of: str, strategy_id: str, safe_data: dict) -> None:
+def _update_cache_strategy(data_dir, as_of: str, strategy_id: str, safe_data: dict, *, validate=None) -> None:
     """单跑后更新缓存中该策略的结果，保持缓存与最新计算一致。"""
     from app.services import strategy_cache
     cached = strategy_cache.read_cache(data_dir)
@@ -429,7 +452,31 @@ def _update_cache_strategy(data_dir, as_of: str, strategy_id: str, safe_data: di
             # 数据不足提示 (#303) 随缓存下发 (get_cached 原样读出),
             # 单跑刷新不得冲掉 run_all 写入的提示
             results[strategy_id]["warnings"] = safe_data["warnings"]
-        strategy_cache.write_cache(data_dir, as_of, results)
+        # write_cache already merges by strategy under its lock; do not replay other
+        # strategies read before a concurrent writer published a newer result.
+        try:
+            strategy_cache.write_cache(data_dir, as_of, {strategy_id: results[strategy_id]},
+                                       validate=validate, strict=validate is not None)
+        except OSError as exc:
+            raise WorkBusyError("策略结果暂时无法保存，请稍后重试") from exc
+
+
+@router.get("/trading-dates")
+def trading_dates(request: Request, asset_type: Literal["stock", "etf"] = "stock") -> dict[str, list[date]]:
+    """策略可选交易日。历史读分区，盘中也接纳当日已到达的行情快照。"""
+    repo = request.app.state.repo
+    today = cn_today()
+    dates = set(enriched_partition_dates(repo.store.data_dir, asset_type, end=today))
+    # 快照尚未落盘时也可选。查询日历不应触发指标预热或因最新日待修补而遮住历史。
+    with contextlib.suppress(DailyIntegrityError):
+        frame, live_date = repo.get_enriched_latest_asset(asset_type, refresh=False)
+        if live_date == today and not frame.is_empty():
+            dates.add(live_date)
+    holidays = announced_weekday_closures()
+    return {
+        "available_dates": sorted(day for day in dates if day.weekday() < 5 and day not in holidays),
+        "holiday_dates": sorted(holidays),
+    }
 
 
 @router.get("/strategies")
@@ -444,6 +491,7 @@ def strategies(
     if engine is None:
         raise HTTPException(status_code=503, detail="策略引擎未初始化")
     presets = []
+    library = strategy_pool.library_metadata(data_dir)
     for meta in engine.list_strategies():
         if meta.get("research_only"):
             continue
@@ -457,6 +505,7 @@ def strategies(
             **meta,
             "name": overrides.get("name") or meta["name"],
             "description": overrides.get("description") or meta.get("description", ""),
+            "library": library.get(sid),
         })
 
     return {"presets": presets, "load_errors": engine.load_errors()}
@@ -470,14 +519,21 @@ def run_custom(req: CustomRequest, request: Request):
     if not as_of:
         raise HTTPException(status_code=400,
                             detail="无可用数据日期 — enriched 表为空,请先运行盘后管道")
-    result = svc.run(
-        as_of=as_of,
-        conditions=req.conditions,
-        order_by=req.order_by,
-        limit=req.limit,
-        pool=req.pool,
-    )
-    safe_data = _safe(asdict(result))
+    identity = screener_work.hard_identity(repo, None, req.asset_type)
+    key = (str(as_of), identity,
+           screener_work.source_version(repo, req.asset_type, "1d", as_of),
+           screener_work.digest(req.model_dump()))
+    def compute():
+        from app.services.heavy_job_limiter import shared_heavy_job_limiter
+
+        _admit_submission(request)
+        with shared_heavy_job_limiter.slot("exclusive"):
+            result = svc.run(as_of=as_of, conditions=req.conditions, order_by=req.order_by,
+                             limit=req.limit, pool=req.pool)
+            screener_work.assert_current(repo, None, req.asset_type, identity)
+            return _safe(asdict(result))
+
+    safe_data = copy.deepcopy(screener_work.custom_work.run(key, compute))
     warnings = _coverage_warnings(svc, as_of)
     if warnings:
         safe_data["warnings"] = warnings
@@ -490,7 +546,7 @@ def run_custom(req: CustomRequest, request: Request):
 def run_preset(req: PresetRequest, request: Request):
     repo = request.app.state.repo
     svc = ScreenerService(repo, asset_type=req.asset_type)
-    as_of = req.as_of or svc.latest_date()
+    as_of = req.as_of or _latest_run_date(svc, req.timeframe)
     if not as_of:
         raise HTTPException(status_code=400, detail="无可用数据日期")
 
@@ -499,6 +555,8 @@ def run_preset(req: PresetRequest, request: Request):
     # ext 投影取结果日分区: 结果表里展示的扩展值(如人气) 必须与叠加条件过滤时用的同一天
     ext_values = _load_ext_value_maps(repo, req.ext_columns, as_of=str(as_of))
     overrides = strategy_config.load_override(data_dir, req.strategy_id)
+    identity = screener_work.identity_for_inputs(repo, getattr(request.app.state, "strategy_engine", None),
+                                                req.asset_type, {req.strategy_id: overrides}, normalized_inputs=True)
     engine = getattr(request.app.state, "strategy_engine", None)
     if not engine:
         raise HTTPException(status_code=404, detail=f"策略引擎未初始化或策略 {req.strategy_id} 不存在")
@@ -509,26 +567,27 @@ def run_preset(req: PresetRequest, request: Request):
         if engine.get(req.strategy_id).meta.get("research_only"):
             raise ValueError(f"unknown strategy: {req.strategy_id}")
         params = dict(overrides.get("params") or {})
-        context = svc.build_strategy_context(
-            engine,
-            as_of,
-            [req.strategy_id],
-            timeframe=req.timeframe,
-            params_map={req.strategy_id: params},
-            overrides_map={req.strategy_id: overrides or {}},
-        )
-        result = engine.run(
-            req.strategy_id,
-            context,
-            pool=req.pool,
-            params=params,
-            overrides=overrides or None,
-        )
+        key = (str(as_of), identity, screener_work.source_version(repo, req.asset_type, req.timeframe, as_of),
+               screener_work.digest(req.model_dump(exclude={"ensure"})))
+
+        def compute():
+            _admit_submission(request)
+            with strategy_run_queue.MANAGER.execution():
+                context = svc.build_strategy_context(
+                    engine, as_of, [req.strategy_id], timeframe=req.timeframe,
+                    params_map={req.strategy_id: params}, overrides_map={req.strategy_id: overrides or {}},
+                )
+                result = engine.run(req.strategy_id, context, pool=req.pool, params=params, overrides=overrides or None)
+                screener_work.assert_current(repo, engine, req.asset_type, identity)
+                return result
+
+        result = copy.deepcopy(screener_work.single_work.run(key, compute, ttl_s=6 if req.ensure else 0))
     except ValueError as e:
         status_code = 404 if "unknown strategy" in str(e) else 400
         raise HTTPException(status_code=status_code, detail=str(e)) from e
 
     safe_data = _safe(asdict(result))
+    safe_data["strategy"] = req.strategy_id
     if req.timeframe == "1d":
         # 数据不足提示随结果返回并写入盘后缓存 (#303); 分钟周期结果不写入盘后缓存
         # (strategy_cache 是日线语义, as_of/updated_at 混入分钟结果会污染页面秒加载路径),
@@ -540,22 +599,46 @@ def run_preset(req: PresetRequest, request: Request):
         )
         if warnings:
             safe_data["warnings"] = warnings
-        _update_cache_strategy(data_dir, str(as_of), req.strategy_id, safe_data)
+        screener_work.assert_current(repo, engine, req.asset_type, identity)
+        _update_cache_strategy(data_dir, str(as_of), req.strategy_id, safe_data,
+                               validate=lambda: screener_work.assert_current(repo, engine, req.asset_type, identity))
 
     return _result_with_ext(safe_data, ext_values)
 
 
-def _cached_with_realtime(request: Request) -> dict:
+def _latest_run_date(svc: ScreenerService, timeframe: str) -> date | None:
+    if timeframe == "1m" and svc.asset_type == "stock":
+        return svc.repo.latest_minute_date_global() or svc.latest_date()
+    return svc.latest_date()
+
+
+def _cached_with_realtime(request: Request, as_of: date | None = None) -> dict:
     """读取盘后缓存，并用监控引擎的实时结果覆盖同策略。"""
     data_dir = request.app.state.repo.store.data_dir
+    from app.services.daily_health import assert_usable
+    assert_usable(data_dir)
     cached = strategy_cache.read_cache(data_dir)
-    if cached is None:
-        cached = {"as_of": None, "results": {}, "updated_at": None}
+    day = as_of.isoformat() if as_of else None
+    if cached is None or (day and cached.get("as_of") != day):
+        cached = {"as_of": day, "results": {}, "updated_at": None}
+    elif day:
+        cached = {**cached, "results": {
+            sid: r for sid, r in (cached.get("results") or {}).items()
+            if isinstance(r, dict) and r.get("as_of") == day
+        }}
+        if cached.get("today_ever_rows"):
+            cached["today_ever_rows"] = {
+                sid: {symbol: row for symbol, row in rows.items()
+                      if isinstance(row, dict) and (not row.get("date") or str(row["date"])[:10] == day)}
+                for sid, rows in cached["today_ever_rows"].items() if isinstance(rows, dict)
+            }
 
     # 叠加监控引擎内存里的实时结果 (若有), 用新鲜数据覆盖同策略的盘后结果
     monitor_engine = getattr(request.app.state, "monitor_engine", None)
     if monitor_engine is not None:
         realtime_results = monitor_engine.latest_strategy_results()
+        if day and realtime_results:
+            realtime_results = {sid: r for sid, r in realtime_results.items() if r.get("as_of") == day}
         if realtime_results:
             results = dict(cached.get("results") or {})
             results.update(realtime_results)
@@ -572,6 +655,8 @@ def _cached_with_realtime(request: Request) -> dict:
 def get_cached(
     request: Request,
     ext_columns: Optional[str] = Query(None, description="逗号分隔: config_id.field_name"),
+    include_events: bool = False,
+    as_of: date | None = None,
 ):
     """读取策略结果缓存, 并叠加监控引擎本轮实时算出的结果。
 
@@ -582,7 +667,7 @@ def get_cached(
     - 价格类展示字段统一用当前实时快照覆盖 (同日才覆盖), 避免列表显示扫描时刻
       价格、详情显示实时价格造成的"同一只票两个涨幅"。
     """
-    cached = _cached_with_live_quotes(request)
+    cached = _cached_with_live_quotes(request, include_events, as_of)
 
     # 无任何数据 (盘后缓存空 + 无实时结果) → 返回空标记, 前端据此提示
     if not cached.get("results") and cached.get("as_of") is None:
@@ -599,17 +684,19 @@ def get_cached(
         for sym_map in ever_rows.values():
             if isinstance(sym_map, dict):
                 result_dates.update(
-                    row.get("date") for row in sym_map.values() if isinstance(row, dict)
+                    row.get("date") or cached.get("as_of") for row in sym_map.values() if isinstance(row, dict)
                 )
-    result_dates.add(None)  # 无日期的结果 → 最新分区兜底
     maps_by_date = _ext_maps_for_dates(request.app.state.repo, ext_columns, result_dates)
     return _cache_payload_with_ext(cached, maps_by_date)
 
 
 @router.get("/cached-summary")
-def get_cached_summary(request: Request):
+def get_cached_summary(request: Request, task_id: str | None = None, as_of: date | None = None):
     """返回策略卡片所需的轻量摘要，不序列化股票明细。"""
-    cached = _cached_with_realtime(request)
+    # Observe task completion before reading its published cache, so a result
+    # committed during this request cannot stop polling with an older snapshot.
+    task = strategy_run_queue.MANAGER.task_status(task_id) if task_id else None
+    cached = _cached_with_realtime(request, as_of)
     results = cached.get("results") or {}
     summary = {
         sid: {
@@ -618,6 +705,7 @@ def get_cached_summary(request: Request):
             # 渐进式 run_all 写入的计算时间戳; 监控实时叠加/旧缓存无此字段 → None,
             # 前端视为新鲜 (有值即为最新一轮实时结果)
             "computed_at": result.get("computed_at"),
+            **({"available_at": result["available_at"]} if result.get("available_at") is not None else {}),
         }
         for sid, result in results.items()
         if isinstance(result, dict)
@@ -639,11 +727,14 @@ def get_cached_summary(request: Request):
     # 分钟策略结果不落 strategy_cache (日线语义), 渐进式转后台算完后在这里
     # 以 handle 快照合入 (仅 as_of 与日线缓存同日的), 前端轮询本端点点亮卡片。
     minute_pending: list[str] = []
-    for m in strategy_run_queue.MANAGER.minute_summaries():
+    identity = screener_work.hard_identity(request.app.state.repo, getattr(request.app.state, "strategy_engine", None), "stock")
+    for m in strategy_run_queue.MANAGER.minute_summaries(identity=identity, asset_type="stock"):
         if m.get("as_of") != cached_as_of:
             continue
         for sid, item in (m.get("results") or {}).items():
-            summary[sid] = item
+            previous = summary.get(sid) or {}
+            if (item.get("computed_at") or 0) >= (previous.get("computed_at") or 0):
+                summary[sid] = item
         minute_pending.extend(m.get("pending") or [])
 
     return {
@@ -652,6 +743,7 @@ def get_cached_summary(request: Request):
         "today_ever_counts": ever_counts,
         "updated_at": cached.get("updated_at"),
         "minute_pending": minute_pending,
+        **({"task": task} if task_id else {}),
     }
 
 
@@ -660,13 +752,15 @@ def get_cached_result(
     strategy_id: str,
     request: Request,
     ext_columns: Optional[str] = Query(None, description="逗号分隔: config_id.field_name"),
+    include_events: bool = False,
+    as_of: date | None = None,
 ):
     """按需返回单个策略的完整明细及其今日失效行。
 
     与 /cached 一致: 价格类展示字段用当前实时快照覆盖 (同日才覆盖), 保证
     详情里的涨跌幅与列表、以及个股详情弹窗同源。
     """
-    cached = _cached_with_live_quotes(request)
+    cached = _cached_with_live_quotes(request, include_events, as_of)
     raw_result = (cached.get("results") or {}).get(strategy_id)
     if not isinstance(raw_result, dict):
         return {
@@ -694,11 +788,10 @@ def get_cached_result(
         if isinstance(strategy_ever_rows, dict):
             ever_maps = _ext_maps_for_dates(
                 repo, ext_columns,
-                {row.get("date") for row in strategy_ever_rows.values() if isinstance(row, dict)}
-                | {result_date},
+                {row.get("date") or result_date for row in strategy_ever_rows.values() if isinstance(row, dict)},
             )
             ever_rows = {
-                symbol: _row_with_ext(row, _maps_for_date(ever_maps, row.get("date")), symbol=symbol)
+                symbol: _row_with_ext(row, _maps_for_date(ever_maps, row.get("date") or result_date), symbol=symbol)
                 for symbol, row in strategy_ever_rows.items()
                 if isinstance(row, dict)
             }
@@ -773,6 +866,8 @@ def _run_all_progressive(
     overrides_map: dict,
     first_return_s: float,
     t_total: float,
+    ensure: bool = False,
+    on_submit=None,
 ) -> dict:
     """run_all 渐进式执行: 快策略随响应先返回, 慢策略后台算完逐个落缓存。
 
@@ -780,12 +875,15 @@ def _run_all_progressive(
     搭车现有执行, 不同请求排队; HTTP 侧只轮询状态快照到首返时限。
     """
     data_dir = repo.store.data_dir
-    key = (asset_type, timeframe, str(as_of), tuple(sorted(all_ids)))
+    identity = screener_work.identity_for_inputs(repo, engine, asset_type, overrides_map)
+    version = screener_work.source_version(repo, asset_type, timeframe, as_of)
+    key = (asset_type, timeframe, str(as_of), tuple(sorted(all_ids)), identity)
     ordered_ids = strategy_run_queue.order_strategy_ids(
         all_ids, strategy_run_queue.load_run_timings(data_dir)
     )
 
     def job(handle: strategy_run_queue.StrategyRunHandle) -> None:
+        screener_work.assert_current(repo, engine, asset_type, identity)
         context = svc.build_strategy_context(
             engine,
             as_of,
@@ -815,24 +913,26 @@ def _run_all_progressive(
             # 逐策略隔离: 单个策略崩溃 (如自定义代码的数据类型错误) 只记
             # 错误跳过, 不让整批剩余策略陪葬 — 其余策略照常算完落缓存。
             try:
-                single = engine.run_all(
-                    context,
-                    params_map=params_map,
-                    overrides_map=overrides_map,
-                    strategy_ids=[sid],
-                    parallel=False,
-                )
-                result = single[sid]
+                def compute(sid=sid):
+                    single = engine.run_all(
+                        context, params_map=params_map, overrides_map=overrides_map,
+                        strategy_ids=[sid], parallel=False,
+                    )
+                    result = single[sid]
+                    return {"total": result.total, "as_of": str(as_of),
+                            "rows": _safe(asdict(result)).get("rows", []),
+                            "computed_at": int(time.time() * 1000)}
+
+                payload = copy.deepcopy(screener_work.batch_results.run(
+                    (identity, asset_type, timeframe, str(as_of), sid, version),
+                    compute, ttl_s=6 if ensure else 0,
+                ))
             except Exception as e:
                 logger.warning("run_all: 策略 %s 执行失败, 跳过: %s", sid, e, exc_info=True)
                 handle.fail_one(sid, str(e))
                 continue
-            payload = {
-                "total": result.total,
-                "as_of": str(as_of),
-                "rows": _safe(asdict(result)).get("rows", []),
-                "computed_at": int(time.time() * 1000),
-            }
+            screener_work.assert_current(repo, engine, asset_type, identity)
+            payload["available_at"] = int(time.time() * 1000)
             if timeframe == "1d":
                 w = _coverage_warnings(
                     svc, as_of, engine=engine, strategy_ids=[sid],
@@ -846,18 +946,33 @@ def _run_all_progressive(
             # 分钟结果不落盘 (strategy_cache 为日线语义), 改经 handle 快照合入 summary
             if timeframe == "1d":
                 try:
-                    strategy_cache.write_cache(data_dir, str(as_of), {sid: payload})
-                except Exception:
+                    strategy_cache.write_cache(
+                        data_dir, str(as_of), {sid: payload},
+                        validate=lambda: screener_work.assert_current(repo, engine, asset_type, identity),
+                        strict=True,
+                    )
+                except WorkBusyError:
+                    raise
+                except Exception:  # noqa: BLE001 -- failed publication must not report availability
                     logger.warning("run_all 渐进写入缓存失败: %s", sid, exc_info=True)
+                    all_results.pop(sid, None)
+                    handle.fail_one(sid, "策略结果暂时无法保存，请稍后重试")
+                    continue
             handle.complete(sid, {k: v for k, v in payload.items() if k != "rows"})
         # 收尾: 与旧版口径一致的整体重写 + 耗时落盘供下次排序 (分钟不落盘)
         if all_results and timeframe == "1d":
+            screener_work.assert_current(repo, engine, asset_type, identity)
             with contextlib.suppress(Exception):
-                strategy_cache.write_cache(data_dir, str(as_of), all_results)
+                strategy_cache.write_cache(
+                    data_dir, str(as_of), all_results,
+                    validate=lambda: screener_work.assert_current(repo, engine, asset_type, identity),
+                )
         strategy_run_queue.record_run_timings(data_dir, elapsed_map)
 
-    handle = strategy_run_queue.MANAGER.get_or_submit(key, ordered_ids, job)
-    deadline = time.perf_counter() + first_return_s
+    handle = strategy_run_queue.MANAGER.get_or_submit(
+        key, ordered_ids, job, reuse_completed_ms=6000 if ensure else 0, source_version=version, on_submit=on_submit,
+    )
+    deadline = time.perf_counter() + (min(first_return_s, 0.25) if ensure else first_return_s)
     snap = handle.snapshot()
     while not snap["done"] and time.perf_counter() < deadline:
         time.sleep(0.2)
@@ -865,7 +980,8 @@ def _run_all_progressive(
 
     done_results = snap["results"]
     if snap["error"] and not done_results:
-        raise HTTPException(status_code=500, detail=snap["error"])
+        raise HTTPException(status_code=snap["error_status"], detail=snap["error"],
+                            headers={"Retry-After": "3"} if snap["error_status"] == 503 else None)
     logger.info(
         "run_all: first return %.1fms (%d done, %d pending)",
         (time.perf_counter() - t_total) * 1000,
@@ -880,6 +996,7 @@ def _run_all_progressive(
         "complete": snap["done"] and not snap["error"],
         "error": snap["error"],
         "started_at": snap["started_at_ms"],
+        "task_id": handle.id,
     }
 
 
@@ -912,7 +1029,7 @@ def run_all(request: Request, body: Optional[dict] = None):
         except ValueError as e:
             raise HTTPException(status_code=400, detail=f"日期格式错误: {e}") from e
     else:
-        as_of = svc.latest_date()
+        as_of = _latest_run_date(svc, timeframe)
     if not as_of:
         return {"as_of": None, "results": {}}
 
@@ -921,7 +1038,7 @@ def run_all(request: Request, body: Optional[dict] = None):
     requested_ids = body.get("strategy_ids")
     skipped_unknown: list[str] = []
     if requested_ids and isinstance(requested_ids, list):
-        all_ids = [str(sid) for sid in requested_ids]
+        all_ids = list(dict.fromkeys(str(sid) for sid in requested_ids))
         # 宽容降级: 策略池可能残留已不存在的策略 ID (如内置策略移除后的
         # 旧数据目录) —— 跳过未知项继续跑, 响应带回 skipped_unknown 供前端
         # 清池; 全部未知才整体 404 (避免空跑被当成成功)。
@@ -977,25 +1094,29 @@ def run_all(request: Request, body: Optional[dict] = None):
             overrides_map=overrides_map,
             first_return_s=first_return_s,
             t_total=t_total,
+            ensure=body.get("ensure") is True,
+            on_submit=lambda: _admit_submission(request),
         )
         if skipped_unknown:
             progressive["skipped_unknown"] = skipped_unknown
         return progressive
 
+    identity = screener_work.identity_for_inputs(repo, engine, asset_type, overrides_map)
+    version = screener_work.source_version(repo, asset_type, timeframe, as_of)
+
+    def compute():
+        _admit_submission(request)
+        with strategy_run_queue.MANAGER.execution():
+            context = svc.build_strategy_context(engine, as_of, all_ids, timeframe=timeframe,
+                                                 params_map=params_map, overrides_map=overrides_map)
+            result = engine.run_all(context, params_map=params_map, overrides_map=overrides_map, strategy_ids=all_ids)
+            screener_work.assert_current(repo, engine, asset_type, identity)
+            return result
+
     try:
-        context = svc.build_strategy_context(
-            engine,
-            as_of,
-            all_ids,
-            timeframe=timeframe,
-            params_map=params_map,
-            overrides_map=overrides_map,
-        )
-        engine_results = engine.run_all(
-            context,
-            params_map=params_map,
-            overrides_map=overrides_map,
-            strategy_ids=all_ids,
+        engine_results = screener_work.full_batch_work.run(
+            (identity, asset_type, timeframe, str(as_of), tuple(sorted(all_ids)), version), compute,
+            ttl_s=6 if body.get("ensure") is True else 0,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
@@ -1022,9 +1143,15 @@ def run_all(request: Request, body: Optional[dict] = None):
     # 写入策略缓存 (供页面秒加载); 分钟周期结果不落盘 (日线语义缓存)
     if results and timeframe == "1d":
         try:
-            strategy_cache.write_cache(data_dir, str(as_of), results)
-        except Exception:  # noqa: BLE001
-            pass
+            strategy_cache.write_cache(data_dir, str(as_of), results,
+                                       validate=lambda: screener_work.assert_current(repo, engine, asset_type, identity),
+                                       strict=True)
+        except WorkBusyError:
+            raise
+        except Exception as exc:  # Legacy full-detail callers still receive computed rows.
+            if body.get("summary_only"):
+                raise WorkBusyError("策略结果暂时无法保存，请稍后重试") from exc
+            logger.warning("策略结果缓存写入失败", exc_info=True)
 
     if body.get("summary_only"):
         return {
@@ -1321,31 +1448,10 @@ def limit_ladder(
 
 
 def _parse_ext_columns(ext_columns: str) -> list[tuple[str, str, str | None]]:
-    """解析 'config_id1.field1@09:20,config_id2.field2' 为 [(config_id, field_name, at), ...]。
+    """解析并去重扩展列；同一输出列存在歧义时返回 400。"""
+    from app.services.ext_data import parse_ext_columns
 
-    可选 "@HH:MM[:SS]" 后缀: 日内多盘表取「该时刻或之前最近一盘」的值;
-    时刻非法时整条 spec 丢弃 (fail-closed, 不静默回退末盘造成口径混淆)。
-    """
-    from app.services.ext_data import norm_ext_snapshot_at
-
-    result = []
-    for part in ext_columns.split(","):
-        part = part.strip()
-        if "." not in part:
-            continue
-        config_id, field_name = part.split(".", 1)
-        at: str | None = None
-        if "@" in field_name:
-            field_name, at_raw = field_name.rsplit("@", 1)
-            try:
-                at = norm_ext_snapshot_at(at_raw)
-            except ValueError:
-                continue
-        config_id = config_id.strip()
-        field_name = field_name.strip()
-        if not config_id or not field_name:
-            continue
-        if not is_valid_ext_ident(config_id) or "\x00" in field_name:
-            continue
-        result.append((config_id, field_name, at))
-    return result
+    try:
+        return parse_ext_columns(ext_columns)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc

@@ -6,13 +6,18 @@ from __future__ import annotations
 
 import logging
 import time
+from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from app import secrets_store
+from app.api.auth import require_management
 from app.data_providers.custom.config import MAX_TIMEOUT
+from app.services.preferences import STOCK_PREVIEW_DAILY_BARS_MAX
+from app.services.stock_info_bar import StockInfoBarLayout
 from app.tickflow import client as tf_client
 from app.tickflow.policy import (
     detect_capabilities,
@@ -25,6 +30,7 @@ from app.tickflow.policy import (
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
+_MANAGE = [Depends(require_management)]
 
 # 默认端点 —— endpoints.json 列表第一项,UI"当前使用"始终对齐此项。
 # 注意:Free 模式 SDK 实际走 free-api(免费数据通道),但 UI 显示统一用默认节点。
@@ -587,6 +593,10 @@ class DatasetConfigIn(BaseModel):
     batch: int | None = None
     rpm: int | None = None
     response_path: str = ""
+    research_profile: Literal[
+        "cn.equity.regular.raw.lot100.v1", "cn.equity.ex-factor.events.v1",
+        "cn.equity.regular.1m.raw.lot100.start.v1", "cn.equity.regular.1m.raw.lot100.end.v1",
+    ] | None = None
     field_map: dict[str, str] = {}
     transforms: dict[str, str] = {}
     symbols_param: str = "symbols"
@@ -668,12 +678,16 @@ def get_preferences() -> dict:
         "instruments_schedule": preferences.get_instruments_schedule(),
         "enriched_batch_size": preferences.get_enriched_batch_size(),
         "index_daily_batch_size": preferences.get_index_daily_batch_size(),
+        "daily_batch_symbols": preferences.get_daily_batch_symbols(),
+        "minute_batch_symbols": preferences.get_minute_batch_symbols(),
+        "backtest_worker_rss_limit_gib": preferences.get_backtest_worker_rss_limit_gib(),
         "watchlist_columns": preferences.get_watchlist_columns(),
         "screener_result_columns": preferences.get_screener_result_columns(),
         "sse_refresh_pages": preferences.get_sse_refresh_pages(),
         "strategy_monitor_enabled": preferences.get_strategy_monitor_enabled(),
         "strategy_monitor_ids": preferences.get_strategy_monitor_ids(),
         "system_notify_enabled": preferences.get_system_notify_enabled(),
+        "paper_webhook_enabled": preferences.get_paper_webhook_enabled(),
         "feishu_webhook_url": preferences.get_feishu_webhook_url(),
         "feishu_webhook_secret": preferences.get_feishu_webhook_secret(),
         "wecom_webhook_url": preferences.get_wecom_webhook_url(),
@@ -687,12 +701,17 @@ def get_preferences() -> dict:
         "webhook_enabled_default": preferences.get_webhook_enabled_default(),
         "webhook_default_channels": preferences.get_webhook_default_channels(),
         "minute_intraday_refresh": preferences.get_minute_intraday_refresh(),
+        "stock_preview_daily_bars": preferences.get_stock_preview_daily_bars(),
+        "stock_info_bar_layout": preferences.load().get("stock_info_bar_layout"),
         "minute_intraday_refresh_interval": preferences.get_minute_intraday_refresh_interval(),
         "monitor_ext_fields": preferences.get_monitor_ext_fields(),
         "nav_order": preferences.get_nav_order(),
         "nav_hidden": preferences.get_nav_hidden(),
+        "nav_layout": preferences.get_nav_layout(),
         "dashboard_layout": preferences.get_dashboard_layout(),
         "screener_auto_run": preferences.get_screener_auto_run(),
+        "assistant_auto_approve_actions": preferences.get_assistant_auto_approve_actions(),
+        "assistant_mask_enabled": preferences.get_assistant_mask_enabled(),
         "limit_ladder_monitor_enabled": preferences.get_limit_ladder_monitor_enabled(),
         "depth_polling_interval": preferences.get_depth_polling_interval(),
         "depth_finalize_time": preferences.get_depth_finalize_time(),
@@ -700,6 +719,9 @@ def get_preferences() -> dict:
         "review_push_channels": preferences.get_review_push_channels(),
         "review_push_mode": preferences.get_review_push_mode(),
         "market_recap_system_prompt": preferences.get_market_recap_system_prompt(),
+        # 界面偏好 (通知弹窗/声效/语音播报/外链模板/界面缩放): 历史只存 localStorage,
+        # 桌面版端口变化后 origin 改变导致读取不到 — 后端保存权威副本, 前端启动时回填。
+        "ui_prefs": preferences.get_ui_prefs(),
         **preferences.get_mining_schedule(),
     }
 
@@ -748,7 +770,7 @@ def save_plugin_key(req: PluginKeyIn) -> dict:
     """保存插件 API Key(先探后存, 对齐 /tickflow-key 语义)。
 
     流程: probe_plugin_key 用候选 Key 实探 → 有效才写 secrets.json
-    ({plugin}_api_key, 优先级高于 .env) → load_all 重扫, 插件即刻变为可切换。
+    ({plugin}_api_key, 优先级高于 .env) → 定向刷新当前插件。
     """
     from app.data_providers import custom as custom_sources
 
@@ -756,15 +778,32 @@ def save_plugin_key(req: PluginKeyIn) -> dict:
     key = req.api_key.strip()
     if not key:
         return {"ok": False, "error": "key empty"}
-    ok, message = custom_sources.probe_plugin_key(name, key)
-    if not ok:
-        return {"ok": False, "reason": "invalid", "error": message}
-    secrets_store.save({f"{name}_api_key": key})
-    custom_sources.load_all()
+    from contextlib import nullcontext
+
+    from app.data_providers.custom import packages
+    external = packages.read_state(name) is not None
+    with packages.mutation() if external else nullcontext():
+        ok, message = custom_sources.probe_plugin_key(name, key)
+        if not ok:
+            return {"ok": False, "reason": "probe_failed" if ok is None else "invalid", "error": message}
+        previous = secrets_store.load().get(f"{name}_api_key") if external else None
+        secrets_store.save({f"{name}_api_key": key})
+        try:
+            if external:
+                custom_sources.refresh_plugin(name, strict=True)
+            else:
+                custom_sources.refresh_plugin(name)
+        except ValueError:
+            if previous is None:
+                secrets_store.clear(f"{name}_api_key")
+            else:
+                secrets_store.save({f"{name}_api_key": previous})
+            return {"ok": False, "error": "插件初始化失败，已保留原配置"}
     status = next((p for p in custom_sources.list_plugins() if p["name"] == name), None)
     return {
         "ok": True,
         "api_key_masked": secrets_store.mask(key),
+        "probe_message": message if message and message != "ok" else None,
         "plugin_available": bool(status and status.get("available")),
         "plugin": status,
     }
@@ -776,12 +815,12 @@ def clear_plugin_key(name: str) -> dict:
     from app.data_providers import custom as custom_sources
 
     manifest = custom_sources.plugin_manifest(name)
-    if manifest is None or not custom_sources.is_builtin(name):
+    if manifest is None:
         raise HTTPException(status_code=404, detail=f"插件 '{name}' 不存在")
     if not manifest.get("api_key_env"):
         raise HTTPException(status_code=400, detail=f"插件 '{name}' 不支持在界面配置 Key")
     secrets_store.clear(f"{name.lower()}_api_key")
-    custom_sources.load_all()
+    custom_sources.refresh_plugin(name)
     status = next((p for p in custom_sources.list_plugins() if p["name"] == name), None)
     return {
         "ok": True,
@@ -790,7 +829,7 @@ def clear_plugin_key(name: str) -> dict:
     }
 
 
-@router.post("/data-sources/reload")
+@router.post("/data-sources/reload", dependencies=_MANAGE)
 def reload_data_sources() -> dict:
     """重新加载 data_sources/*.yaml。"""
     from app.data_providers import custom as custom_sources
@@ -798,7 +837,7 @@ def reload_data_sources() -> dict:
     return list_data_sources()
 
 
-@router.post("/plugins/{name}/install")
+@router.post("/plugins/{name}/install", dependencies=_MANAGE)
 def install_plugin(name: str) -> dict:
     """安装指定插件的依赖 (npm install / pip install), 完成后重新扫描。
 
@@ -817,7 +856,7 @@ def install_plugin(name: str) -> dict:
     return result
 
 
-@router.delete("/plugins/{name}/install")
+@router.delete("/plugins/{name}/install", dependencies=_MANAGE)
 def uninstall_plugin(name: str) -> dict:
     """卸载指定插件的依赖 (删除 node_modules / pip uninstall), 完成后重新扫描。
 
@@ -854,7 +893,7 @@ def get_data_source(name: str) -> dict:
     return cfg
 
 
-@router.post("/data-sources")
+@router.post("/data-sources", dependencies=_MANAGE)
 def save_data_source(req: CustomSourceIn) -> dict:
     """创建或更新一个自定义数据源 yaml, 保存后自动 reload。
 
@@ -882,7 +921,7 @@ def save_data_source(req: CustomSourceIn) -> dict:
     return list_data_sources()
 
 
-@router.delete("/data-sources/{name}")
+@router.delete("/data-sources/{name}", dependencies=_MANAGE)
 def delete_data_source(name: str, request: Request) -> dict:
     """删除一个自定义数据源 yaml, 保存后自动 reload。
 
@@ -912,7 +951,7 @@ def delete_data_source(name: str, request: Request) -> dict:
     return list_data_sources()
 
 
-@router.post("/data-sources/test")
+@router.post("/data-sources/test", dependencies=_MANAGE)
 def test_data_source(req: CustomSourceTestIn) -> dict:
     """试拉自定义数据源，不写盘。"""
     from app.data_providers import custom as custom_sources
@@ -942,10 +981,15 @@ def update_data_providers(req: DataProvidersIn, request: Request) -> dict:
     """保存数据源选择。"""
     from app.services import preferences
     updates = req.model_dump(exclude_none=True)
-    if updates:
-        preferences.save(updates)
-    # 刷新能力快照: 当前 provider 变化会改变自定义源能力增广结果 (读缓存, 无网络请求)
-    request.app.state.capabilities = detect_capabilities()
+    with preferences.mutation():
+        from app.data_providers import custom as custom_sources
+        removing = {p["name"] for p in custom_sources.list_plugins() if p.get("pending_remove")}
+        if any(provider.lower() in removing for provider in updates.values()):
+            raise HTTPException(400, "该插件正在等待卸载，请选择其他数据源")
+        if updates:
+            preferences.save(updates)
+        # 与插件卸载共用写锁，避免并发请求重新引用已移除的数据源。
+        request.app.state.capabilities = detect_capabilities()
     return {
         "daily_data_provider": preferences.get_daily_data_provider(),
         "adj_factor_provider": preferences.get_adj_factor_provider(),
@@ -1009,6 +1053,23 @@ class NavHiddenIn(BaseModel):
     nav_hidden: list[str]
 
 
+class NavLayoutIn(BaseModel):
+    nav_layout: dict | None
+    nav_hidden: list[str] | None = None
+
+
+@router.put("/preferences/nav-layout")
+def update_nav_layout(req: NavLayoutIn) -> dict:
+    from app.services import preferences
+
+    try:
+        layout = preferences.set_nav_layout(req.nav_layout, req.nav_hidden)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"nav_layout": layout, "nav_order": preferences.get_nav_order(),
+            "nav_hidden": preferences.get_nav_hidden()}
+
+
 @router.put("/preferences/nav-order")
 def update_nav_order(req: NavOrderIn) -> dict:
     """保存左侧菜单排序（内置页面 path + 扩展分析菜单 id 的有序列表）。"""
@@ -1056,6 +1117,57 @@ def get_screener_result_columns() -> dict:
     from app.services import preferences
     cols = preferences.get_screener_result_columns()
     return {"columns": cols}
+
+
+class StockPreviewPrefsIn(BaseModel):
+    stock_preview_daily_bars: int = Field(strict=True, ge=1, le=STOCK_PREVIEW_DAILY_BARS_MAX)
+
+
+@router.put("/preferences/stock-preview")
+def update_stock_preview_preferences(req: StockPreviewPrefsIn) -> dict:
+    """保存个股详情的日 K 首屏根数。"""
+    from app.services import preferences
+
+    updates = req.model_dump()
+    preferences.save(updates)
+    return updates
+
+
+@router.put("/preferences/stock-info-bar")
+def update_stock_info_bar_layout(layout: StockInfoBarLayout, only_if_unset: bool = False) -> dict:
+    """保存个股信息条与默认方案。浏览器旧配置仅在服务端未配置时迁入。"""
+    from app.services import preferences
+
+    key = "stock_info_bar_layout"
+    with preferences.mutation():
+        if only_if_unset:
+            current = preferences.load().get(key)
+            if current is not None:
+                return {key: current}
+        updates = {key: layout.model_dump(by_alias=True, exclude_unset=True)}
+        preferences.save(updates)
+    return updates
+
+
+class UiPrefsIn(BaseModel):
+    """界面偏好增量更新; 值为 null = 删除该项 (回前端默认)。"""
+
+    model_config = ConfigDict(extra="allow")
+
+
+@router.put("/preferences/ui-prefs")
+def update_ui_prefs(req: UiPrefsIn) -> dict:
+    """保存界面偏好 (通知弹窗/声效/语音播报/外链模板/界面缩放)。
+
+    键集合由 services.preferences 的白名单约束 (未知键忽略); 用 extra=allow 的
+    透传模型而非逐字段声明, 新增一项只需前后端各加一个键, 不产生两处易漂移的清单。
+    """
+    from app.services import preferences
+    try:
+        saved = preferences.set_ui_prefs(req.model_dump())
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    return {"ui_prefs": saved}
 
 
 @router.put("/preferences/screener-result-columns")
@@ -1162,12 +1274,14 @@ def update_realtime_quotes(req: RealtimeQuotesPrefs, request: Request) -> dict:
         if repo is not None:
             try:
                 issues = data_integrity.scan_recent_integrity(repo.store.data_dir)
+                issues = [i for i in issues if i.table in data_integrity.active_daily_tables()]
             except Exception:  # noqa: BLE001
                 issues = []
             earliest = data_integrity.earliest_issue_day(issues)
             if issues and data_integrity.within_auto_repair_window(earliest):
+                symbols = data_integrity._stock_snapshot_symbols(issues)
                 job_id, is_new = data_integrity.launch_integrity_repair(
-                    request.app.state, earliest, "realtime_gate",
+                    request.app.state, earliest, "realtime_gate", symbols=symbols,
                 )
                 if job_id is not None:
                     detail = (
@@ -1177,6 +1291,16 @@ def update_realtime_quotes(req: RealtimeQuotesPrefs, request: Request) -> dict:
                         + f"（任务 {job_id}）"
                     )
                     raise HTTPException(status_code=409, detail=detail)
+                backoff = data_integrity.repair_backoff_remaining_s(
+                    repo.store.data_dir, earliest,
+                )
+                if backoff > 0:
+                    raise HTTPException(status_code=409, detail=(
+                        f"检测到{data_integrity.describe_issues(issues)}；"
+                        f"上次自动修复未成功（多为数据源拉取失败），"
+                        f"{int(backoff // 60) + 1} 分钟后将自动重试，"
+                        "也可到 数据→修正数据 手动执行"
+                    ))
 
     preferences.save({"realtime_quotes_enabled": req.realtime_quotes_enabled})
     if qs:
@@ -1195,6 +1319,42 @@ def update_realtime_quote_scope(req: RealtimeQuoteScopePrefs) -> dict:
     from app.services import preferences
     cfg = req.model_dump(exclude_none=True)
     return preferences.set_realtime_quote_scope(cfg)
+
+
+class AssistantAutoApproveIn(BaseModel):
+    """AI 助手动作工具免确认开关。"""
+
+    enabled: bool
+
+
+@router.put("/preferences/assistant-auto-approve")
+def update_assistant_auto_approve(req: AssistantAutoApproveIn) -> dict:
+    """保存 AI 助手「动作工具免确认」开关。
+
+    打开后 create_signal_strategy / run_backtest / add_to_watchlist / sync_data
+    不再弹确认卡, 直接执行。默认关闭; 轮次检查点不受影响。
+    """
+    from app.services import preferences
+    saved = preferences.set_assistant_auto_approve_actions(req.enabled)
+    return {"assistant_auto_approve_actions": saved}
+
+
+class AssistantMaskIn(BaseModel):
+    """AI 助手毛玻璃遮罩开关。"""
+
+    enabled: bool
+
+
+@router.put("/preferences/assistant-mask")
+def update_assistant_mask(req: AssistantMaskIn) -> dict:
+    """保存 AI 助手「毛玻璃遮罩」开关 (默认开启)。
+
+    开启时助手抽屉背后覆盖毛玻璃遮罩, 点击遮罩关闭助手;
+    关闭则恢复非模态体验 (页面主体可正常交互)。纯视觉偏好, 无副作用。
+    """
+    from app.services import preferences
+    saved = preferences.set_assistant_mask_enabled(req.enabled)
+    return {"assistant_mask_enabled": saved}
 
 
 class WatchlistGroupsInNavPrefs(BaseModel):
@@ -1384,8 +1544,31 @@ class QuoteIntervalIn(BaseModel):
     interval: float
 
 
+class AuctionStrategyWindowIn(BaseModel):
+    """竞价策略评估窗口。字段均可选, 只更新传入项。"""
+    enabled: bool | None = None
+    start: str | None = Field(None, pattern=r"^\d{2}:\d{2}(:\d{2})?$")
+    end: str | None = Field(None, pattern=r"^\d{2}:\d{2}(:\d{2})?$")
+
+
 class SystemNotifyPrefsIn(BaseModel):
     enabled: bool
+
+
+class PaperWebhookPrefsIn(BaseModel):
+    enabled: bool
+
+
+@router.put("/preferences/paper-webhook")
+def update_paper_webhook(req: PaperWebhookPrefsIn) -> dict:
+    """模拟盘成交推送开关 — 只影响模拟盘成交的 Webhook, 不动监控规则与竞价推送。
+
+    模拟盘成交不经规则的 webhook_channels 勾选 (成交事件没有规则载体), 只要配了
+    地址就投递。自动跟单频繁时容易把策略告警刷掉, 因此单独给一个开关。
+    """
+    from app.services import preferences
+    saved = preferences.set_paper_webhook_enabled(req.enabled)
+    return {"paper_webhook_enabled": saved}
 
 
 @router.put("/preferences/system-notify")
@@ -1544,7 +1727,7 @@ def test_webhook(req: WebhookTestIn) -> dict:
     """
     from app.services import preferences, webhook_adapter
 
-    title = "TickFlow Stock Panel 推送测试"
+    title = "Tick Stock Panel 推送测试"
     body = "如果你看到这条消息，说明推送配置正确 🎉"
 
     if req.channel == "feishu":
@@ -1718,6 +1901,33 @@ def get_quote_interval(request: Request) -> dict:
         "min_interval": qs.get_min_interval(),
         "max_interval": qs.MAX_INTERVAL,
     }
+
+
+@router.get("/preferences/auction-strategy-window")
+def get_auction_strategy_window_pref() -> dict:
+    """竞价策略评估窗口 (盘前只跑 type=strategy 规则的时段)。
+
+    默认 09:25:30~09:30:00。窗口必须晚于数据源定型时刻, 早于开盘, 才能让竞价
+    策略在开盘前出结果并推送。
+    """
+    from app.services import preferences
+
+    enabled, start, end = preferences.get_auction_strategy_window()
+    return {
+        "enabled": enabled, "start": start, "end": end,
+        "default_start": "09:25:30", "default_end": "09:30:00",
+    }
+
+
+@router.put("/preferences/auction-strategy-window")
+def update_auction_strategy_window_pref(req: AuctionStrategyWindowIn) -> dict:
+    """更新竞价策略评估窗口。字段可选, 只改传入项; 非法时刻归一为默认值。"""
+    from app.services import preferences
+
+    enabled, start, end = preferences.set_auction_strategy_window(
+        enabled=req.enabled, start=req.start, end=req.end,
+    )
+    return {"enabled": enabled, "start": start, "end": end}
 
 
 class TestEndpointIn(BaseModel):
@@ -1992,6 +2202,37 @@ def update_index_daily_batch_size(req: IndexDailyBatchSizeIn) -> dict:
     return {"index_daily_batch_size": size}
 
 
+class BatchSymbolsIn(BaseModel):
+    size: int
+
+
+@router.put("/preferences/daily-batch-symbols")
+def update_daily_batch_symbols(req: BatchSymbolsIn) -> dict:
+    """保存 daily-batch 单请求标的数上限 (同时是前端分块大小)。"""
+    from app.services import preferences
+    return {"daily_batch_symbols": preferences.set_daily_batch_symbols(req.size)}
+
+
+@router.put("/preferences/minute-batch-symbols")
+def update_minute_batch_symbols(req: BatchSymbolsIn) -> dict:
+    """保存 minute-batch 单请求标的数上限 (同时是前端分块大小)。"""
+    from app.services import preferences
+    return {"minute_batch_symbols": preferences.set_minute_batch_symbols(req.size)}
+
+
+class BacktestWorkerRssLimitIn(BaseModel):
+    gib: int = Field(ge=0, le=64, description="回测/优化 worker RSS 上限 (GiB), 0 = 不限制")
+
+
+@router.put("/preferences/backtest-worker-rss-limit")
+def update_backtest_worker_rss_limit(req: BacktestWorkerRssLimitIn) -> dict:
+    """保存回测/优化 worker RSS 内存上限 (GiB)。对下一个任务即生效, 无需重启。"""
+    from app.services import preferences
+    return {
+        "backtest_worker_rss_limit_gib": preferences.set_backtest_worker_rss_limit_gib(req.gib)
+    }
+
+
 # ── 五档盘口 sealed 配置 ──────────────────────────────
 
 class LimitLadderMonitorIn(BaseModel):
@@ -2015,7 +2256,7 @@ def update_limit_ladder_monitor(req: LimitLadderMonitorIn, request: Request) -> 
 @router.post("/preferences/limit-ladder-monitor/run")
 def run_limit_ladder_fix(request: Request) -> dict:
     """立即手动修正一次真假板(拉取五档盘口 + 更新缓存)。需 Pro+。"""
-    from app.tickflow.capabilities import Cap
+    from app.data_providers.capability_set import Cap
     capset = request.app.state.capabilities
     capset.require(Cap.DEPTH5_BATCH)  # 无能力抛 CapabilityDenied(403)
 
@@ -2037,7 +2278,7 @@ class DepthPollingIntervalIn(BaseModel):
 @router.put("/preferences/depth-polling-interval")
 def update_depth_polling_interval(req: DepthPollingIntervalIn, request: Request) -> dict:
     """保存五档盘口盘中轮询间隔(秒)。需 Pro+。"""
-    from app.tickflow.capabilities import Cap
+    from app.data_providers.capability_set import Cap
     request.app.state.capabilities.require(Cap.DEPTH5_BATCH)
 
     from app.services import preferences
@@ -2053,7 +2294,7 @@ class DepthFinalizeTimeIn(BaseModel):
 @router.put("/preferences/depth-finalize-time")
 def update_depth_finalize_time(req: DepthFinalizeTimeIn, request: Request) -> dict:
     """保存盘后 sealed 定版时间(范围15:01~18:00)并立即 reschedule。需 Pro+。"""
-    from app.tickflow.capabilities import Cap
+    from app.data_providers.capability_set import Cap
     request.app.state.capabilities.require(Cap.DEPTH5_BATCH)
 
     from app.services import preferences
@@ -2184,14 +2425,14 @@ class ApiTokenCreateIn(BaseModel):
     scopes: list[str]
 
 
-@router.get("/api-tokens")
+@router.get("/api-tokens", dependencies=_MANAGE)
 def api_tokens_list(request: Request) -> dict:
     from app.services import api_tokens as svc
 
     return {"tokens": svc.list_tokens(request.app.state.repo.store.data_dir)}
 
 
-@router.post("/api-tokens")
+@router.post("/api-tokens", dependencies=_MANAGE)
 def api_tokens_create(body: ApiTokenCreateIn, request: Request) -> dict:
     """创建 Token — 明文只在本次响应出现一次, 前端弹窗提示立即保存。"""
     from app.services import api_tokens as svc
@@ -2203,10 +2444,102 @@ def api_tokens_create(body: ApiTokenCreateIn, request: Request) -> dict:
     return {"token": record, "plaintext": plaintext}
 
 
-@router.delete("/api-tokens/{token_id}")
+@router.delete("/api-tokens/{token_id}", dependencies=_MANAGE)
 def api_tokens_revoke(token_id: str, request: Request) -> dict:
     from app.services import api_tokens as svc
 
     if not svc.revoke_token(request.app.state.repo.store.data_dir, token_id):
         raise HTTPException(status_code=404, detail=f"Token '{token_id}' 不存在")
     return {"status": "revoked", "id": token_id}
+
+
+# ── 声效语音包: 用户上传自定义提示音 (data/sound_packs), 前端以 custom:<文件名> 选择 ──
+
+_SOUND_PACK_DIR = "sound_packs"
+# 浏览器 <audio> 即取即播, 单文件无需过大; 过大的文件上传慢且占磁盘
+_SOUND_PACK_MAX_BYTES = 4 * 1024 * 1024
+_SOUND_PACK_EXTS = {".mp3", ".wav", ".ogg", ".m4a", ".aac", ".flac", ".opus", ".webm"}
+_SOUND_PACK_MEDIA_TYPES = {
+    ".mp3": "audio/mpeg", ".wav": "audio/wav", ".ogg": "audio/ogg",
+    ".m4a": "audio/mp4", ".aac": "audio/aac", ".flac": "audio/flac",
+    ".opus": "audio/ogg", ".webm": "audio/webm",
+}
+
+
+def _sound_pack_dir(request: Request) -> Path:
+    return request.app.state.repo.store.data_dir / _SOUND_PACK_DIR
+
+
+def _safe_pack_path(pack_dir: Path, name: str) -> Path:
+    """名字 → 目录内路径; 拒绝穿越/非法名。"""
+    if not name or "/" in name or "\\" in name or ".." in name or name != name.strip():
+        raise HTTPException(status_code=400, detail="语音包名称非法")
+    path = (pack_dir / name).resolve()
+    if path.parent != pack_dir.resolve():
+        raise HTTPException(status_code=400, detail="语音包名称非法")
+    return path
+
+
+@router.get("/sound-packs")
+def sound_packs_list(request: Request) -> dict:
+    pack_dir = _sound_pack_dir(request)
+    packs: list[dict] = []
+    if pack_dir.is_dir():
+        for f in sorted(pack_dir.iterdir()):
+            if f.is_file() and f.suffix.lower() in _SOUND_PACK_EXTS:
+                packs.append({
+                    "name": f.name,
+                    "size": f.stat().st_size,
+                    "ext": f.suffix.lower().lstrip("."),
+                })
+    return {"packs": packs}
+
+
+@router.post("/sound-packs")
+async def sound_packs_upload(request: Request, file: UploadFile = File(...)) -> dict:
+    import re
+
+    raw = file.filename or ""
+    suffix = Path(raw).suffix.lower()
+    if suffix not in _SOUND_PACK_EXTS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"不支持的音频格式 '{suffix or '(无后缀)'}', 可选: {', '.join(sorted(_SOUND_PACK_EXTS))}",
+        )
+    # 词干只保留安全字符 (中文/字母/数字/_-.), 其余替换为 _; 控制长度防文件名失控
+    stem = re.sub(r"[^\w\-.()\u4e00-\u9fff]", "_", Path(raw).stem).strip("._")[:40] or "pack"
+    name = f"{stem}{suffix}"
+
+    data = await file.read()
+    if len(data) > _SOUND_PACK_MAX_BYTES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"文件超过 {_SOUND_PACK_MAX_BYTES // 1024 // 1024}MB 上限 (当前 {len(data) / 1024 / 1024:.1f}MB)",
+        )
+    if not data:
+        raise HTTPException(status_code=400, detail="空文件")
+
+    pack_dir = _sound_pack_dir(request)
+    pack_dir.mkdir(parents=True, exist_ok=True)
+    target = _safe_pack_path(pack_dir, name)
+    # 同名重传 = 替换 (用户自定义音的自然语义)
+    target.write_bytes(data)
+    return {"status": "saved", "pack": {"name": name, "size": len(data), "ext": suffix.lstrip(".")}}
+
+
+@router.delete("/sound-packs/{name}")
+def sound_packs_delete(name: str, request: Request) -> dict:
+    path = _safe_pack_path(_sound_pack_dir(request), name)
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail=f"语音包 '{name}' 不存在")
+    path.unlink()
+    return {"status": "deleted", "name": name}
+
+
+@router.get("/sound-packs/{name}/file")
+def sound_packs_file(name: str, request: Request) -> FileResponse:
+    path = _safe_pack_path(_sound_pack_dir(request), name)
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail=f"语音包 '{name}' 不存在")
+    media_type = _SOUND_PACK_MEDIA_TYPES.get(path.suffix.lower(), "application/octet-stream")
+    return FileResponse(path, media_type=media_type)

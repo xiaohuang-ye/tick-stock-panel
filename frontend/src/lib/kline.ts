@@ -20,11 +20,11 @@ export function klineDailyQueryOptions(
 ) {
   return {
     queryKey: QK.kline(symbol, dateRange.start, dateRange.end, extColumns),
-    queryFn: () => api.klineDaily(symbol, undefined, dateRange, extColumns),
+    queryFn: ({ signal }: { signal?: AbortSignal } = {}) => api.klineDaily(symbol, undefined, dateRange, extColumns, signal),
     // 工厂无 TData 泛型, 参数用 any 以便 useQuery/prefetchQuery 共用
     placeholderData: (prev: any, prevQuery: any) => {
       const prevKey = prevQuery?.queryKey as readonly unknown[] | undefined
-      return prevKey?.[1] === symbol ? prev : undefined
+      return prevKey?.[1] === symbol && prevKey[3] === dateRange.end ? prev : undefined
     },
   }
 }
@@ -40,7 +40,10 @@ export function mergeLatestKlineRow(
   current: KlineDailyResponse | undefined,
   latest: KlineDailyLatestResponse,
 ): KlineDailyResponse | undefined {
-  if (!current || !latest.row || current.symbol !== latest.symbol) return current
+  if (!current || current.symbol !== latest.symbol) return current
+  if (latest.asset_type && latest.asset_type !== current.asset_type) current = { ...current, asset_type: latest.asset_type }
+  if (latest.quote_freshness) current = { ...current, quote_freshness: latest.quote_freshness }
+  if (!latest.row) return current
 
   const latestDate = String(latest.row.date).slice(0, 10)
   const last = current.rows.at(-1)
@@ -66,7 +69,7 @@ export function mergeLatestKlineRow(
 export function klineMinuteQueryOptions(symbol: string, date?: string, live?: boolean) {
   return {
     queryKey: QK.klineMinute(symbol, date ?? ''),
-    queryFn: () => api.klineMinute(symbol, date ?? undefined, live),
+    queryFn: ({ signal }: { signal?: AbortSignal } = {}) => api.klineMinute(symbol, date ?? undefined, live, signal),
   }
 }
 
@@ -79,8 +82,16 @@ const CLOSE_MINUTE = '15:00'
 const MARKET_ALL_OVER = '15:30'
 
 /** 北京时间今日 YYYY-MM-DD (与后端 cn_today 同口径; 不用 UTC toISOString, 避免傍晚错日)。 */
-function cnToday(): string {
-  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(new Date())
+export function cnToday(now = new Date()): string {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(now)
+}
+
+export function klineDateRange(months = 6, today = cnToday()): { start: string; end: string } {
+  const [year, month, day] = today.split('-').map(Number)
+  const start = new Date(Date.UTC(year, month - 1 - months, 1))
+  const lastDay = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + 1, 0)).getUTCDate()
+  start.setUTCDate(Math.min(day, lastDay))
+  return { start: start.toISOString().slice(0, 10), end: today }
 }
 
 /** 北京时间此刻 'HH:MM'。 */
@@ -129,7 +140,7 @@ export function minuteRefetchInterval(ms?: number) {
 export function klineMinuteRangeQueryOptions(symbol: string, days: number) {
   return {
     queryKey: QK.klineMinuteRange(symbol, days),
-    queryFn: () => api.klineMinuteRange(symbol, days),
+    queryFn: ({ signal }: { signal?: AbortSignal } = {}) => api.klineMinuteRange(symbol, days, signal),
     placeholderData: (prev: any, prevQuery: any) => {
       const prevKey = prevQuery?.queryKey as readonly unknown[] | undefined
       return prevKey?.[1] === symbol ? prev : undefined

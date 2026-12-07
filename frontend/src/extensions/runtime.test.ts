@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { loadRuntimePageExtensions, packToExtension, runtimeBundleUrl, type PagePackExtension, type RuntimePageMeta } from './runtime'
 import type { FrontendExtensionModule } from './types'
 
@@ -38,10 +38,69 @@ describe('packToExtension: 契约校验与转换', () => {
     expect(() => packToExtension({ ...pack(), navigation: [] })).toThrow('navigation')
     expect(() => packToExtension({ ...pack(), routes: [{ id: 'x', path: 'relative', mount: () => {} }] })).toThrow('绝对路径')
     expect(() => packToExtension({ ...pack(), routes: [{ id: 'x', path: '/x' }] as never })).toThrow('mount')
+    expect(() => packToExtension({
+      id: 'demo.slot', apiVersion: 1, slots: [{ name: 'invalid.slot' as never, id: 's1', mount: () => {} }],
+    })).toThrow('插槽名不受支持')
+    expect(() => packToExtension({
+      id: 'demo.slot', apiVersion: 1, slots: [{ name: 'stock-preview.tabs', id: 'tab1', mount: () => {} }],
+    })).toThrow('label')
+  })
+
+  it('支持纯插槽 Page Pack（无需 routes/navigation）与混合包', () => {
+    const pureSlot = packToExtension({
+      id: 'demo.slot-only',
+      apiVersion: 1,
+      slots: [
+        { name: 'abnormal.auction.extra', id: 's1', order: 20, mount: () => {} },
+        { name: 'stock-preview.tabs', id: 't1', label: '自定义标签', mount: () => {} },
+      ],
+    })
+    expect(pureSlot.routes).toBeUndefined()
+    expect(pureSlot.navigation).toBeUndefined()
+    expect(pureSlot.slots).toHaveLength(2)
+    expect(pureSlot.slots?.[0].name).toBe('abnormal.auction.extra')
+    expect(pureSlot.slots?.[0].order).toBe(20)
+    expect(typeof pureSlot.slots?.[0].component).toBe('function')
+    expect((pureSlot.slots?.[1] as { label?: string }).label).toBe('自定义标签')
   })
 })
 
 describe('loadRuntimePageExtensions', () => {
+  it('页面脚本不响应时仍完成启动，隔离故障且不迟到注册', async () => {
+    vi.resetModules()
+    const registry = await import('./registry')
+    let finish!: (value: { default: PagePackExtension }) => void
+    const pending = new Promise<{ default: PagePackExtension }>(resolve => { finish = resolve })
+    try {
+      await Promise.race([
+        loadRuntimePageExtensions({
+          fetchList: async () => [{ id: 'slow', enabled: true }, { id: 'ok', enabled: true }],
+          importModule: url => url.includes('/slow/') ? pending : Promise.resolve({ default: pack() }),
+          loadInto: registry.loadFrontendExtensions,
+          timeoutMs: 10,
+        }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('启动被页面脚本阻塞')), 250)),
+      ])
+      registry.finalizeFrontendExtensions(new Set())
+      expect(registry.getFrontendExtensionRoutes().map(r => r.path)).toEqual(['/demo-hello'])
+      expect(registry.getFrontendExtensionLoadErrors()).toEqual([
+        expect.objectContaining({ source: 'runtime:slow', error: 'timeout' }),
+      ])
+    } finally {
+      finish({ default: pack({ id: 'late.page' }) })
+    }
+    await pending
+    expect(registry.getFrontendExtensionRoutes()).toHaveLength(1)
+  })
+  it('整包页面必须属于已就绪的配套后端，不能注册其他扩展 ID', async () => {
+    const rec = recorder()
+    await loadRuntimePageExtensions({
+      fetchList: async () => [{ id: 'package:demo.backend', managed_by: 'demo.backend', enabled: true }],
+      importModule: async () => ({ default: pack() }),
+      loadInto: rec.loadInto,
+    })
+    await expect(rec.calls[0]['runtime:package:demo.backend']()).rejects.toThrow('配套后端')
+  })
   it('只加载已启用页面插件, loader 键带 runtime: 前缀且完成契约转换', async () => {
     const rec = recorder()
     await loadRuntimePageExtensions({

@@ -54,11 +54,16 @@ export const UNSORTABLE_KEYS = new Set(['signals', 'candle', 'intraday', 'strate
 
 /**
  * 取一列在某行上的排序标量值。builtin 列按 key 映射到行字段；ext 列走
- * `${configId}__${fieldName}`；不可排序列返回 null。
+ * `${configId}__${fieldName}`；合成列按首个引用列的原始值；不可排序列返回 null。
  */
 export function getSortValue(r: any, col: ColumnConfig): any {
   if (col.source.type === 'ext') {
     return r[`${col.source.configId}__${col.source.fieldName}`]
+  }
+  if (col.source.type === 'computed') {
+    // 模板首项通常是主值 (如 名次(变化) 按名次排); 引用 source 存在 part 里, 不依赖引用列是否在列表里
+    const first = col.computedConfig?.parts[0]
+    return first ? getSortValue(r, { id: first.columnId, source: first.source, label: '', visible: true }) : null
   }
   const key = col.source.key
   switch (key) {
@@ -114,6 +119,17 @@ export function getSortValue(r: any, col: ColumnConfig): any {
     case 'added_at':      return r.added_at ? cnDateTimeFromUtc(r.added_at) : null
     case 'pct_since_added': return r.pct_since_added
     case 'score':         return r.score
+    // 财务列: 之前缺 case, 导致这 10 列点击表头无法排序 (恒为 null 排最后)
+    case 'eps':           return r.eps
+    case 'bps':           return r.bps
+    case 'roe':           return r.roe
+    case 'pe_ttm':        return r.pe_ttm
+    case 'pb':            return r.pb
+    case 'gross_margin':  return r.gross_margin
+    case 'net_margin':    return r.net_margin
+    case 'revenue_yoy':   return r.revenue_yoy
+    case 'net_income_yoy':return r.net_income_yoy
+    case 'debt_ratio':    return r.debt_ratio
     default: return null
   }
 }

@@ -14,6 +14,7 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 
+from app.parquet import parquet_glob
 from app.strategy import paper
 
 logger = logging.getLogger(__name__)
@@ -77,7 +78,7 @@ def _last_close(data_dir: Path, symbol: str, asset_type: str) -> float | None:
     try:
         import polars as pl
         df = (
-            pl.scan_parquet((base / "**" / "*.parquet").as_posix())
+            pl.scan_parquet(parquet_glob(base))
             .filter(pl.col("symbol") == symbol)
             .sort("date")
             .select(pl.col("close").last())
@@ -126,6 +127,9 @@ def delete_account(request: Request, force: bool = False, account: str = Query(p
     result, err = paper.delete_account(_data_dir(request), _acc(request, account), force=force)
     if err:
         raise HTTPException(status_code=400 if "force" in (err or "") else 404, detail=err)
+    from app.strategy import paper_watch
+
+    paper_watch.sync_from_state(request.app.state, _data_dir(request))  # 账户删了, 绑定集变了
     return {"ok": True, "deleted": _acc(request, account), **(result or {})}
 
 
@@ -141,10 +145,17 @@ def overview(request: Request, account: str = Query(paper.DEFAULT_ACCOUNT_ID)):
     acc = paper.get_account(data_dir, acc_id)
     if acc is None:
         return {"initialized": False, "account_id": acc_id}
-    ov = paper.overview(data_dir, account_id=acc_id)
+    positions = paper.load_positions(data_dir, acc_id)
+    held_pairs = [
+        (sym, pos.get("asset_type", "stock"))
+        for sym, pos in positions.items()
+        if pos.get("qty", 0) > 0
+    ]
+    close_prices = paper.latest_close_prices(data_dir, held_pairs) if held_pairs else {}
+    ov = paper.overview(data_dir, close_prices, account_id=acc_id, estimating=False)
     ov["fees"] = {k: acc[k] for k in ("commission_pct", "stamp_tax_pct", "slippage_bps")}
 
-    # 盘中实时估算: 从行情服务的当日 enriched 快照取 raw_close (软失败, 降级日线)
+    # 盘中实时估算: 从行情服务的当日 enriched 快照取 raw_close (缺标的回退最近收盘价, 软失败降级日线)
     qs = getattr(request.app.state, "quote_service", None)
     if qs is not None and acc.get("status") == "active":
         try:
@@ -152,7 +163,7 @@ def overview(request: Request, account: str = Query(paper.DEFAULT_ACCOUNT_ID)):
             from app.market_time import cn_today
             if not enriched.is_empty() and enriched_date == cn_today() and ov.get("holdings"):
                 snapshot = dict(zip(enriched["symbol"].to_list(), enriched["raw_close"].to_list(), strict=False))
-                live = paper.overview(data_dir, snapshot, account_id=acc_id)
+                live = paper.overview(data_dir, {**close_prices, **snapshot}, account_id=acc_id, estimating=True)
                 live["fees"] = ov["fees"]
                 return live
         except Exception as e:
@@ -206,7 +217,15 @@ def list_trades(request: Request, account: str = Query(paper.DEFAULT_ACCOUNT_ID)
 @router.get("/positions")
 def list_positions(request: Request, account: str = Query(paper.DEFAULT_ACCOUNT_ID)):
     data_dir = _data_dir(request)
-    ov = paper.overview(data_dir, account_id=_acc(request, account))
+    acc_id = _acc(request, account)
+    positions = paper.load_positions(data_dir, acc_id)
+    held_pairs = [
+        (sym, pos.get("asset_type", "stock"))
+        for sym, pos in positions.items()
+        if pos.get("qty", 0) > 0
+    ]
+    close_prices = paper.latest_close_prices(data_dir, held_pairs) if held_pairs else {}
+    ov = paper.overview(data_dir, close_prices, account_id=acc_id, estimating=False)
     return {"holdings": ov.get("holdings", []), "initialized": ov.get("initialized", False)}
 
 
@@ -253,12 +272,23 @@ def compare_accounts(request: Request):
         except Exception as e:  # noqa: BLE001 — 快照来源不定 (行情服务/数据缺失), 软失败降级定版口径
             logger.warning("paper compare 实时快照不可用, 用定版口径: %s", e)
 
-    rows = []
+    # 先汇总全部账户持仓标的并集, 每类资产只扫一次日K取最近收盘价 (定版口径, 避免逐账户扫盘)
+    active_accounts: list[tuple[str, dict]] = []
+    union_holdings: dict[str, str] = {}
     for acc_id in paper.list_account_ids(data_dir):
         acc = paper.get_account(data_dir, acc_id)
         if acc is None:
             continue
-        ov = paper.overview(data_dir, account_id=acc_id)
+        active_accounts.append((acc_id, acc))
+        for sym, pos in paper.load_positions(data_dir, acc_id).items():
+            if pos.get("qty", 0) > 0 and sym not in union_holdings:
+                union_holdings[sym] = pos.get("asset_type", "stock")
+    close_prices = paper.latest_close_prices(data_dir, union_holdings) if union_holdings else {}
+    merged_live = {**close_prices, **live_snapshot} if live_snapshot is not None else None
+
+    rows = []
+    for acc_id, acc in active_accounts:
+        ov = paper.overview(data_dir, close_prices, account_id=acc_id, estimating=False)
         if not ov.get("initialized"):
             continue  # 空壳目录 (懒创建) 不进对比
         st = paper.stats(data_dir, acc_id)
@@ -270,8 +300,8 @@ def compare_accounts(request: Request):
         rules = paper_auto.load_auto_rules(data_dir, acc_id)
         # 盘中估算字段 (加法扩展): live_* 为快照价口径, 旧前端忽略不影响
         live_total = live_pnl_pct = None
-        if live_snapshot is not None and acc.get("status") == "active":
-            live_ov = paper.overview(data_dir, live_snapshot, account_id=acc_id)
+        if merged_live is not None and acc.get("status") == "active":
+            live_ov = paper.overview(data_dir, merged_live, account_id=acc_id, estimating=True)
             if live_ov.get("initialized"):
                 live_total = live_ov.get("total")
                 if initial > 0:
@@ -327,13 +357,10 @@ def rebuild(request: Request, account: str = Query(paper.DEFAULT_ACCOUNT_ID)):
 @router.post("/freeze")
 def freeze(request: Request, frozen: bool = True, account: str = Query(paper.DEFAULT_ACCOUNT_ID)):
     """冻结/解冻账户: 冻结后拒绝新订单, 持仓只读。"""
-    data_dir = _data_dir(request)
-    acc_id = _acc(request, account)
-    acc = paper.get_account(data_dir, acc_id)
-    if acc is None:
-        raise HTTPException(status_code=400, detail="尚未创建模拟账户")
-    acc["status"] = "frozen" if frozen else "active"
-    paper.save_account(data_dir, acc, acc_id)
+    try:
+        acc = paper.update_settings(_data_dir(request), _acc(request, account), frozen=frozen)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     return {"account": acc}
 
 
@@ -369,28 +396,31 @@ def list_auto_rules(request: Request, account: str = Query(paper.DEFAULT_ACCOUNT
 
 @router.post("/auto_rules")
 def create_auto_rule(request: Request, body: AutoRuleModel, account: str = Query(paper.DEFAULT_ACCOUNT_ID)):
-    from app.strategy import paper_auto
+    from app.strategy import paper_auto, paper_watch
     try:
         rule = paper_auto.create_auto_rule(_data_dir(request), body.model_dump(), _acc(request, account))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
+    paper_watch.sync_from_state(request.app.state, _data_dir(request))  # 绑定即评估
     return {"rule": rule}
 
 
 @router.post("/auto_rules/{rule_id}/enabled")
 def set_auto_rule_enabled(request: Request, rule_id: str, enabled: bool, account: str = Query(paper.DEFAULT_ACCOUNT_ID)):
-    from app.strategy import paper_auto
+    from app.strategy import paper_auto, paper_watch
     rule = paper_auto.set_enabled(_data_dir(request), rule_id, enabled, _acc(request, account))
     if rule is None:
         raise HTTPException(status_code=404, detail=f"规则不存在: {rule_id}")
+    paper_watch.sync_from_state(request.app.state, _data_dir(request))
     return {"rule": rule}
 
 
 @router.delete("/auto_rules/{rule_id}")
 def delete_auto_rule(request: Request, rule_id: str, account: str = Query(paper.DEFAULT_ACCOUNT_ID)):
-    from app.strategy import paper_auto
+    from app.strategy import paper_auto, paper_watch
     if not paper_auto.delete_auto_rule(_data_dir(request), rule_id, _acc(request, account)):
         raise HTTPException(status_code=404, detail=f"规则不存在: {rule_id}")
+    paper_watch.sync_from_state(request.app.state, _data_dir(request))
     return {"ok": True}
 
 
@@ -470,4 +500,7 @@ def arena_batch_create(request: Request, body: ArenaBatchModel):
             created.append({"account": account_id, "name": acc_name, "rule_id": saved["id"]})
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
+    from app.strategy import paper_watch
+
+    paper_watch.sync_from_state(request.app.state, data_dir)  # 绑定即评估
     return {"created": created}

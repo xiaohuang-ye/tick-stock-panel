@@ -20,10 +20,12 @@ import shutil
 import time
 import uuid
 from collections.abc import Callable
+from datetime import date
 from datetime import timedelta as _timedelta
 from pathlib import Path
 
 import polars as pl
+from tivelo_data.legacy.frame import filter_halt_days
 
 from app.config import settings
 from app.enriched_generation import (
@@ -31,7 +33,7 @@ from app.enriched_generation import (
     enriched_publication_incomplete,
 )
 from app.market_time import cn_today
-from app.parquet import scan_daily_parquet, scan_enriched_parquet, scan_parquet_compat
+from app.parquet import parquet_glob, scan_daily_parquet, scan_enriched_parquet, scan_parquet_compat
 from app.price_limits import (
     no_limit_window_days,
     no_limit_window_margin_days,
@@ -679,7 +681,9 @@ def _needed_references_limit_prices(needed: set[str]) -> bool:
             return True
     return False
 
-def compute_signals(df: pl.DataFrame, needed: set[str] | None = None) -> pl.DataFrame:
+def compute_signals(
+    df: pl.DataFrame, needed: set[str] | None = None, *, attach_extensions: bool = True,
+) -> pl.DataFrame:
     """注入自定义信号布尔列 (含迁移自内置的 signal_* 定义)。
 
     输入必须包含 compute_indicators() 产出的指标列。
@@ -692,7 +696,8 @@ def compute_signals(df: pl.DataFrame, needed: set[str] | None = None) -> pl.Data
     # 都按列存在性解析。历史多日帧仅注入时序模式 —— 快照代表"最新值",
     # 历史回看注入会引入未来数据 (CONTRIBUTING §5.3)。
     from app.factors import ext_factors
-    df = ext_factors.attach_ext_columns(df, include_snapshot=False)
+    if attach_extensions:
+        df = ext_factors.attach_ext_columns(df, include_snapshot=False)
     # 条件引用的注册表因子列先复用评分物化管线补算 (虚拟/自定义/复合均可)。
     from app.strategy import custom_signals
     exprs = _get_custom_signal_exprs()
@@ -821,29 +826,39 @@ def compute_limit_signals(
 
     # 计算换手率(%) = volume(手) * 10000 / float_shares(股)
     if "turnover_rate" in want and "float_shares" in df.columns and "volume" in df.columns:
-        df = df.with_columns(
+        computed = (
             pl.when(pl.col("float_shares") > 0)
               .then(pl.col("volume") * 10000.0 / pl.col("float_shares"))
               .otherwise(None)
-              .alias("turnover_rate")
         )
+        # 股本缺失算不出时保留已落盘的换手率 (同为百分数口径), 不把有效值冲成空 (#622)
+        if "turnover_rate" in df.columns:
+            computed = pl.coalesce(computed, pl.col("turnover_rate").cast(pl.Float64, strict=False))
+        df = df.with_columns(computed.alias("turnover_rate"))
     elif "turnover_rate" in want and "turnover_rate" not in df.columns:
         df = df.with_columns(pl.lit(None).cast(pl.Float64).alias("turnover_rate"))
 
     # 前一日参考收盘价（交易所涨跌停基准价）
-    # 仅在 adj_factor 发生变化（除权除息 XD/DR）时使用前复权昨收作为交易所参考价;
-    # 否则使用原始 raw_close.shift(1) 以避免浮点精度误差。
+    # 仅在 adj_factor 发生变化（除权除息 XD/DR）时用 前复权昨收/当日复权比例 还原到
+    # 当日口径 (即交易所除权参考价 = raw_prev / ex_factor); 否则使用原始
+    # raw_close.shift(1) 以避免浮点精度误差。注意不能直接用前复权昨收 —— 它还被
+    # 更晚的除权事件缩放过, 会把限价压低 F(prev)/F(today) 倍 (除权日误判封板)。
     if not need_price_limits:
         cleanup = [c for c in ("name", "float_shares", "limit_up", "limit_down", "listing_date") if c in df.columns]
         return df.drop(cleanup)
 
     _adj_today = pl.col("close") / pl.col("raw_close")
     _adj_yesterday = pl.col("close").shift(1).over("symbol") / pl.col("raw_close").shift(1).over("symbol")
-    _adj_changed = (_adj_today - _adj_yesterday).abs() > 1e-6
+    # raw_close=0 等脏行会让 _adj_today 变 inf: 不守卫的话 then 分支除以 inf 得
+    # 参考价 0, 产出行内一致的"涨停价 0"; 这里要求比例有限且为正, 脏行退化为
+    # 原始昨收口径 (与 matrix 路径的 current_raw>0 守卫对齐)。
+    _adj_changed = (
+        (_adj_today - _adj_yesterday).abs() > 1e-6
+    ) & _adj_today.is_finite() & (_adj_today > 0)
     df = df.with_columns(
         pl.when(_adj_changed)
-        .then(pl.col("close").shift(1).over("symbol"))   # 除权: 使用前复权昨收
-        .otherwise(pl.col("raw_close").shift(1).over("symbol"))  # 正常: 使用原始昨收
+        .then(pl.col("close").shift(1).over("symbol") / _adj_today)  # 除权: 除权参考价
+        .otherwise(pl.col("raw_close").shift(1).over("symbol"))      # 正常: 原始昨收
         .alias("_prev_raw_close")
     )
 
@@ -1055,23 +1070,6 @@ def compute_all(
     return df
 
 
-def filter_halt_days(df: pl.DataFrame) -> pl.DataFrame:
-    """过滤停牌日。
-
-    停牌日的 open/high 必然为 0 (无集合竞价)。注意 close 可能被数据源
-    填充为前收盘价而非 0, 因此不能用 "OHLC 全零" 判断, 否则会漏过这类
-    停牌记录 (如 *ST 撤销风险警示的停牌日), 污染 MA/ATR 等指标。旧版实时
-    落盘还会先把 open/high=0 填成 close, 对这类历史数据用零成交量和零成交额
-    作为兼容判据。
-    """
-    if df.is_empty() or "open" not in df.columns or "high" not in df.columns:
-        return df
-    halted = (pl.col("open") == 0) & (pl.col("high") == 0)
-    if "volume" in df.columns and "amount" in df.columns:
-        halted = halted | ((pl.col("volume") == 0) & (pl.col("amount") == 0))
-    return df.filter(~halted)
-
-
 # ================================================================
 # Pipeline: 盘后全量计算 + 写入
 # ================================================================
@@ -1183,7 +1181,7 @@ def load_benchmark_momentum(data_dir: Path) -> pl.DataFrame | None:
 
     frame: pl.DataFrame | None = None
     try:
-        index_glob = str(Path(data_dir) / "kline_index_daily" / "**" / "*.parquet")
+        index_glob = parquet_glob(Path(data_dir) / "kline_index_daily")
         wanted: list[str] = []
         bench_of: dict[str, str] = {}
         for bench_key, candidates in _BENCHMARK_PREFERENCE.items():
@@ -1424,18 +1422,13 @@ _BATCH_TARGET_ROWS = 150_000          # 小内存单批目标行数 (宽表 ~60-
 _BATCH_MIN_SYMBOLS = 50
 _MERGE_DATE_CHUNKS = 15               # 最终合并按日期切 15 块流式执行
 
-_ram_bytes_cache: int | None | bool = False  # False = 未探测
-
 
 def _total_ram_bytes() -> int | None:
-    global _ram_bytes_cache
-    if _ram_bytes_cache is False:
-        try:
-            import psutil
-            _ram_bytes_cache = psutil.virtual_memory().total
-        except Exception:
-            _ram_bytes_cache = None
-    return _ram_bytes_cache  # type: ignore[return-value]
+    try:
+        from app.services.memory_budget import memory_budget
+        return memory_budget().total_bytes
+    except Exception:
+        return None
 
 
 def _adaptive_sym_batch(default_batch: int, rows_per_symbol: int) -> int:
@@ -1546,6 +1539,72 @@ def _compute_storage_batches(
     return pl.concat(parts, how="diagonal_relaxed", rechunk=False)
 
 
+def recompute_daily_symbols(
+    repo, asset_type: str, *, start: date, symbols: list[str] | None,
+    on_batch_done: Callable[[int, int], None] | None = None,
+) -> int:
+    """修补后按股票重算: 输入使用完整本地原始历史, 只发布 start 起的受影响行。
+
+    复用正式的复权、历史股本、停牌及连板计算, 不用已有 enriched 作原始价格前缀。
+    均线/MACD 等宽指标由现有读取链按新版本重新计算。
+    """
+    from app.repository import daily_dirname, enriched_dirname
+    from app.services import daily_health, data_integrity, preferences
+
+    root = Path(repo.store.data_dir)
+    files = repo.daily_repair_files(asset_type)
+    if not files:
+        raise ValueError("没有可用于重算的原始日K")
+    raw_scan = scan_daily_parquet(files, glob=False, cast_options=pl.ScanCastOptions(integer_cast="allow-float"))
+    selected = sorted(set(symbols)) if symbols is not None else raw_scan.select("symbol").unique().collect()["symbol"].to_list()
+    if not selected:
+        raise ValueError("没有可用于重算的股票")
+    factors = _load_factors(root / ("adj_factor_etf" if asset_type == "etf" else "adj_factor") / "all.parquet") if asset_type != "index" else pl.DataFrame()
+    instruments = repo.get_instruments_asset("stock") if asset_type == "stock" else pl.DataFrame()
+    shares = load_share_history(root) if asset_type == "stock" else pl.DataFrame()
+    batch_size = max(1, min(preferences.get_enriched_batch_size(), 200))
+    publication = EnrichedPublication(root, asset_type, recover=True,
+                                     claim_wait_s=_PUBLICATION_CLAIM_WAIT_S, purpose="daily_repair")
+    written = 0
+    total = (len(selected) + batch_size - 1) // batch_size
+    try:
+        for offset in range(0, len(selected), batch_size):
+            batch = selected[offset:offset + batch_size]
+            raw = raw_scan.filter(pl.col("symbol").is_in(batch)).sort(["symbol", "date"]).collect(engine="streaming")
+            bad = data_integrity.invalid_daily_rows(raw)
+            if not bad.is_empty():
+                issues = data_integrity.inspect_invalid_history(root, daily_dirname(asset_type), files, bad)
+                daily_health.record_issues(root, issues)
+                if issues:
+                    first = issues[0]
+                    codes = "、".join(first.symbols[:5]) or "无法定位具体标的"
+                    raise ValueError(
+                        f"{daily_health.ASSET_LABELS[asset_type]}在 {first.day} 的原始历史日K仍异常"
+                        f"（{codes}：{first.reason}）, 未发布指标。"
+                        "已加入自检报告，请到 数据→自检/修补 处理后重试"
+                    )
+                raise ValueError("原始日K未通过校验或在检查期间发生变化，请重新自检或完成当日日K同步后重试，未发布指标")
+            enriched = compute_enriched(
+                raw,
+                factors=factors.filter(pl.col("symbol").is_in(batch)) if not factors.is_empty() else factors,
+                instruments=instruments.filter(pl.col("symbol").is_in(batch)) if not instruments.is_empty() else instruments,
+                historical_shares=shares.filter(pl.col("symbol").is_in(batch)) if not shares.is_empty() else shares,
+            )
+            output = _select_storage_cols(enriched.filter(pl.col("date") >= start))
+            written += repo.replace_enriched_rows(asset_type, output, start=start, symbols=batch, publication=publication)
+            publication.heartbeat()
+            if on_batch_done:
+                on_batch_done(offset // batch_size + 1, total)
+        publication.commit()
+    except BaseException:
+        publication.abandon()
+        raise
+    table = enriched_dirname(asset_type)
+    repo.refresh_view("kline_enriched" if asset_type == "stock" else table, parquet_glob(root / table))
+    repo.invalidate_enriched_asset(asset_type)
+    return written
+
+
 def run_pipeline(data_dir: Path | None = None,
                  symbols: list[str] | None = None,
                  new_dates_only: bool = False,
@@ -1610,13 +1669,13 @@ def _run_pipeline_impl(data_dir: Path | None = None,
     daily_dir = d / "kline_daily"
     enriched_base = d / "kline_daily_enriched"
     factor_path = d / "adj_factor" / "all.parquet"
-    inst_glob = str(d / "instruments" / "**" / "*.parquet")
+    inst_glob = parquet_glob(d / "instruments")
 
     if not daily_dir.exists() or not any(daily_dir.rglob("*.parquet")):
         logger.info("无日K数据, 跳过管道")
         return 0
 
-    daily_glob = (daily_dir / "**" / "*.parquet").as_posix()
+    daily_glob = parquet_glob(daily_dir)
     _cast = pl.ScanCastOptions(integer_cast="allow-float")
     written = 0
 
@@ -1651,9 +1710,9 @@ def _run_pipeline_impl(data_dir: Path | None = None,
         if new_date_dirs:
             # 计算阶段可能持续数分钟且不写分区, 先续一次心跳再开始。
             publication.heartbeat()
-            raw_new = scan_daily_parquet(new_date_dirs[0] / "*.parquet", cast_options=_cast)
+            raw_new = scan_daily_parquet(parquet_glob(new_date_dirs[0], "*.parquet"), cast_options=_cast)
             for nd in new_date_dirs[1:]:
-                raw_new = pl.concat([raw_new, scan_daily_parquet(nd / "*.parquet", cast_options=_cast)], how="diagonal_relaxed")
+                raw_new = pl.concat([raw_new, scan_daily_parquet(parquet_glob(nd, "*.parquet"), cast_options=_cast)], how="diagonal_relaxed")
             raw_new = raw_new.sort(["symbol", "date"]).collect(streaming=True)
 
             # 增量模式: 只算新日期, 但指标需要历史窗口
@@ -1727,7 +1786,7 @@ def _run_pipeline_impl(data_dir: Path | None = None,
                     out.parent.mkdir(parents=True, exist_ok=True)
                     date_df_storage = _select_storage_cols(date_df)
                     if out.exists():
-                        existing = pl.read_parquet(out)
+                        existing = pl.read_parquet(out, glob=False)
                         existing = existing.filter(~pl.col("symbol").is_in(list(sym_set)))
                         date_df_storage = pl.concat([existing, date_df_storage], how="diagonal_relaxed")
                     date_df_storage = date_df_storage.sort(["symbol"])
@@ -1754,7 +1813,7 @@ def _run_pipeline_impl(data_dir: Path | None = None,
     # ── 按 symbol 分批处理: 指标全部 over("symbol") 分组, 分批不改变结果 ──
     # 文件列表只收集一次, 批间复用 (避免每批重新展开 glob)
     daily_files = sorted(str(p) for p in daily_dir.rglob("*.parquet"))
-    lf_all = scan_daily_parquet(daily_files, cast_options=_cast)
+    lf_all = scan_daily_parquet(daily_files, glob=False, cast_options=_cast)
     if symbols:
         sym_set = set(symbols)
         lf_all = lf_all.filter(pl.col("symbol").is_in(list(sym_set)))
@@ -1801,7 +1860,7 @@ def _run_pipeline_impl(data_dir: Path | None = None,
             batch_syms = all_symbols[batch_start:batch_end]
 
             # 只读取本批 symbol 的数据
-            lf_batch = scan_daily_parquet(daily_files, cast_options=_cast)
+            lf_batch = scan_daily_parquet(daily_files, glob=False, cast_options=_cast)
             lf_batch = lf_batch.filter(pl.col("symbol").is_in(batch_syms))
             raw = lf_batch.sort(["symbol", "date"]).collect(streaming=True)
 
@@ -1840,7 +1899,7 @@ def _run_pipeline_impl(data_dir: Path | None = None,
                         out.parent.mkdir(parents=True, exist_ok=True)
                         date_df_storage = _select_storage_cols(date_df)
                         if out.exists():
-                            existing = pl.read_parquet(out)
+                            existing = pl.read_parquet(out, glob=False)
                             existing = existing.filter(~pl.col("symbol").is_in(batch_syms))
                             date_df_storage = pl.concat([existing, date_df_storage], how="diagonal_relaxed")
                         date_df_storage = date_df_storage.sort(["symbol"])
@@ -1883,7 +1942,7 @@ def _run_pipeline_impl(data_dir: Path | None = None,
                 if p.is_dir()
             }
             unique_dates = sorted(
-                scan_enriched_parquet(staging_files).select("date").unique()
+                scan_enriched_parquet(staging_files, glob=False).select("date").unique()
                 .collect()["date"].to_list()
             )
             rebuilt_dates = {
@@ -1914,7 +1973,7 @@ def _run_pipeline_impl(data_dir: Path | None = None,
                 lo = unique_dates[ci]
                 hi = unique_dates[min(ci + chunk, len(unique_dates)) - 1]
                 block = (
-                    scan_enriched_parquet(staging_files)
+                    scan_enriched_parquet(staging_files, glob=False)
                     .filter((pl.col("date") >= lo) & (pl.col("date") <= hi))
                     .sort(["date", "symbol"])
                     .collect(streaming=True)
@@ -1945,7 +2004,7 @@ def _load_factors(factor_path: Path) -> pl.DataFrame:
     if not factor_path.exists():
         return pl.DataFrame()
     try:
-        return pl.read_parquet(factor_path)
+        return pl.read_parquet(factor_path, glob=False)
     except Exception as e:  # noqa: BLE001
         logger.warning("复权因子读取失败: %s", e)
         return pl.DataFrame()
@@ -1963,7 +2022,7 @@ def _load_recent_history(enriched_base: Path, symbols: list[str], days: int) -> 
     try:
         lf = (
             scan_enriched_parquet(
-                str(enriched_base / "**" / "*.parquet"),
+                parquet_glob(enriched_base),
                 cast_options=cast_options,
             )
             .filter(
@@ -2061,11 +2120,11 @@ def compute_enriched_today(
     if "prev_close" not in df.columns:
         prev_close = pl.col("close_right") if "close_right" in df.columns else pl.col("close")
         df = df.with_columns(prev_close.alias("prev_close"))
-    elif "_adj_factor" in df.columns:
-        # 保存 API 原始前收盘价 (用于涨跌停价计算)
+    else:
+        # 行情源的当日参考价在任何复权转换前保存，涨跌停判定使用原价。
         df = df.with_columns(pl.col("prev_close").alias("_prev_close_raw"))
-        # API 返回的 prev_close 是原始价, 乘复权因子对齐复权价 (用于 change_pct)
-        df = df.with_columns((pl.col("prev_close") * pl.col("_adj_factor").fill_null(1.0)).alias("prev_close"))
+        if "_adj_factor" in df.columns:
+            df = df.with_columns((pl.col("prev_close") * pl.col("_adj_factor").fill_null(1.0)).alias("prev_close"))
 
     # change_pct / change_amount / amplitude: 有则直接用, 无则计算
     if "change_pct" not in df.columns:
@@ -2250,6 +2309,18 @@ def compute_enriched_today(
     # ---- 涨跌停判定价 + 换手率 + 连板 (信号布尔列由定义注入) ----
     if instruments is not None and not instruments.is_empty():
         df = _compute_limit_signals_today(df, instruments)
+    else:
+        # 无 instruments 时无法可靠算换手率与连板: 补显式空值列保持存储 schema 完整,
+        # 绝不伪装为 0, 同时避免下游策略按列名引用直接 ColumnNotFoundError (#622)
+        missing_storage: list[pl.Expr] = []
+        if "turnover_rate" not in df.columns:
+            missing_storage.append(pl.lit(None, dtype=pl.Float64).alias("turnover_rate"))
+        if "consecutive_limit_ups" not in df.columns:
+            missing_storage.append(pl.lit(None, dtype=pl.UInt32).alias("consecutive_limit_ups"))
+        if "consecutive_limit_downs" not in df.columns:
+            missing_storage.append(pl.lit(None, dtype=pl.UInt32).alias("consecutive_limit_downs"))
+        if missing_storage:
+            df = df.with_columns(missing_storage)
 
     # ---- 清理内部列 ----
     drop_cols = [
@@ -2331,27 +2402,27 @@ def _compute_limit_signals_today(df: pl.DataFrame, instruments: pl.DataFrame) ->
 
     df = df.join(inst_subset, on="symbol", how="left", suffix="_inst")
 
-    # 换手率: API 有则直接用, 无则从 float_shares 计算
-    if "turnover_rate" not in df.columns:
-        if "float_shares" in df.columns and "volume" in df.columns:
+    # 换手率: API 有则直接用, 缺失值或无列时从 float_shares 补算; 都不可用时补空列防缺列 (#622)
+    if "float_shares" in df.columns and "volume" in df.columns:
+        computed = (
+            pl.when(pl.col("float_shares") > 0)
+              .then(pl.col("volume") * 10000.0 / pl.col("float_shares"))
+              .otherwise(None)
+        )
+        if "turnover_rate" in df.columns:
             df = df.with_columns(
-                pl.when(pl.col("float_shares") > 0)
-                  .then(pl.col("volume") * 10000.0 / pl.col("float_shares"))
-                  .otherwise(None)
+                pl.coalesce(pl.col("turnover_rate").cast(pl.Float64, strict=False), computed)
                   .alias("turnover_rate")
             )
+        else:
+            df = df.with_columns(computed.alias("turnover_rate"))
+    elif "turnover_rate" not in df.columns:
+        df = df.with_columns(pl.lit(None, dtype=pl.Float64).alias("turnover_rate"))
 
     # 涨跌停 (用 raw_close / raw_high 和前一日原始收盘价)
-    # 优先用 API 原始前收盘价, 回退到 close_right, 最后回退到 raw_close
-    if "_prev_close_raw" in df.columns:
-        if "close_right" in df.columns:
-            prev_raw = pl.when(pl.col("_prev_close_raw").is_not_null()).then(pl.col("_prev_close_raw")).otherwise(pl.col("close_right"))
-        else:
-            prev_raw = pl.col("_prev_close_raw")
-    elif "close_right" in df.columns:
-        prev_raw = pl.col("close_right")
-    else:
-        prev_raw = pl.col("raw_close")
+    # 历史复权因子无法证明当日的除权参考价。缺少行情参考价时，仅采用当日权威限价。
+    reference = pl.col("_prev_close_raw") if "_prev_close_raw" in df.columns else pl.lit(None, dtype=pl.Float64)
+    prev_raw = pl.when(reference.is_finite() & (reference > 0)).then(reference)
     is_risk_warning = pl.col("_is_st") if "_is_st" in df.columns else pl.lit(False)
     trade_date = pl.col("date") if "date" in df.columns else pl.lit(cn_today())
     limit_pct = polars_price_limit_pct(

@@ -1,87 +1,22 @@
-"""Provider contracts for external market data sources.
+"""Compatibility import for the provider contracts now owned by Tivelo Data."""
 
-The first implementation wraps TickFlow. Other providers (Tushare/AkShare/etc.)
-should return the same normalized Polars schemas so storage, indicators and
-backtests stay data-source agnostic.
-"""
-from __future__ import annotations
+import sys
 
-from collections.abc import Callable
-from dataclasses import dataclass
-from datetime import datetime
-from typing import Literal, Protocol
-
-import polars as pl
-
-AssetType = Literal["stock", "index", "etf"]
+from tivelo_data.legacy import base as _implementation
 
 
 class UpstreamThrottledError(RuntimeError):
-    """上游数据源限流/持续空返回, 本轮拉取中止。
+    """上游数据源限流/持续空返回, 本轮拉取中止 (fork 补丁)。
 
     由具体 provider 在具备熔断条件的拉取路径上抛出(如连续多批完全空结果),
     调用方据此跳过该阶段并可见化, 而不是空转到超时后与「无新增」混淆。
     """
 
 
-@dataclass(frozen=True)
-class ProviderCapabilities:
-    instruments: bool = False
-    daily: bool = False
-    adj_factor: bool = False
-    minute: bool = False
-    realtime: bool = False
-    depth5: bool = False
-    financial: bool = False
+# 契约实现已迁移到 tivelo_data, 但本地 provider/同步链路仍按
+# app.data_providers.base.UpstreamThrottledError 引用, 故挂到被委托模块上,
+# 保持 `from app.data_providers.base import UpstreamThrottledError` 可用。
+_implementation.UpstreamThrottledError = UpstreamThrottledError
 
-
-class MarketDataProvider(Protocol):
-    name: str
-    capabilities: ProviderCapabilities
-
-    def get_instruments(self, asset_type: AssetType) -> pl.DataFrame:
-        """Return normalized instruments: symbol/name/code/exchange/asset_type/source."""
-
-    def get_daily(
-        self,
-        symbols: list[str],
-        start_time: datetime | None,
-        end_time: datetime | None,
-        asset_type: AssetType,
-    ) -> pl.DataFrame:
-        """Return normalized daily K rows."""
-
-    def get_adj_factors(
-        self,
-        symbols: list[str],
-        start_time: datetime | None,
-        end_time: datetime | None,
-        asset_type: AssetType,
-    ) -> pl.DataFrame:
-        """Return normalized adjustment factors: symbol/trade_date/ex_factor."""
-
-    def get_minute(
-        self,
-        symbols: list[str],
-        start_time: datetime | None,
-        end_time: datetime | None,
-        asset_type: AssetType,
-        freq: str = "1m",
-        on_chunk_done: Callable[[int, int], None] | None = None,
-    ) -> pl.DataFrame:
-        """Return normalized minute K rows. Implementations may return empty.
-
-        on_chunk_done 契约: provider 实现内部以 2 参 (cur, total) 调用;
-        3 参 seg_label 适配由 kline_sync._try_custom_minute 包装层负责,
-        不应泄漏到 provider 契约层。
-        """
-
-    def get_realtime(
-        self,
-        universes: list[str] | None = None,
-        symbols: list[str] | None = None,
-    ) -> pl.DataFrame:
-        """Return normalized realtime quotes. Implementations may return empty."""
-
-    def get_depth_batch(self, symbols: list[str]) -> dict[str, dict]:
-        """Return five-level order books keyed by symbol."""
+# Preserve class identity and existing plugin imports, including monkeypatching.
+sys.modules[__name__] = _implementation

@@ -9,9 +9,10 @@
  * 财务率类用 fmtPct、kdj 用 toFixed(1)、vol_ma 用 fmtBigNum 等。
  */
 import type { ReactNode } from 'react'
-import { fmtPrice, fmtPct, fmtBigNum, fmtVolume, priceColorClass, cnDateFromUtc } from '@/lib/format'
+import { fmtPrice, fmtPct, fmtBigNum, fmtVolume, priceColorClass, cnDateFromUtc, pricePrecision } from '@/lib/format'
 import type { ColumnConfig } from '@/lib/list-columns'
-import { NUM_CELL_CLASS } from '@/lib/stock-table'
+import { getSortValue, NUM_CELL_CLASS } from '@/lib/stock-table'
+import { resolveDisplayValue, displayToneClass, parseComputedTemplate, computedPartValue, resolveComputedPart } from '@/lib/column-display'
 
 // ===== 板块标识（自选/策略页统一口径） =====
 
@@ -36,15 +37,15 @@ export function RSIBadge({ value }: { value: number | null | undefined }) {
 
 // ===== 纯数据列渲染 =====
 
-function fmtMaybePrice(value: any) {
-  return value != null && !Number.isNaN(value) ? fmtPrice(value) : '—'
+function fmtMaybePrice(value: any, digits = 2) {
+  return value != null && !Number.isNaN(value) ? fmtPrice(value, digits) : '—'
 }
 
 /**
  * 渲染一个纯数据内置列的 <td>。
  * 返回 null 表示该列不属于纯数据列（symbol/strategies/score/signals/candle 等），由调用方处理。
  */
-export function renderBuiltinDataCell(r: any, col: ColumnConfig): ReactNode | null {
+export function renderBuiltinDataCell(r: any, col: ColumnConfig, assetType: string | undefined = r.asset_type): ReactNode | null {
   if (col.source.type !== 'builtin') return null
   const key = col.source.key
 
@@ -54,26 +55,34 @@ export function renderBuiltinDataCell(r: any, col: ColumnConfig): ReactNode | nu
   }
 
   const numCls = `${alignTdClass(col.align)} ${NUM_CELL_CLASS}`
+  const digits = pricePrecision(assetType)
+
+  // 列配置了显示规则 (表达式/着色): 统一按数值套用规则, 不再走该列的专用格式。
+  // 规则不适用 (值缺失/非数值) 时落回下面的默认渲染, 仍显示 "—"
+  if (col.displayRule) {
+    const ruled = resolveDisplayValue(getSortValue(r, col), col)
+    if (ruled) return <td key={col.id} className={`${numCls} ${displayToneClass(ruled.tone)}`}>{ruled.text}</td>
+  }
 
   switch (key) {
     // 价格
     case 'price':
-      return <td key={col.id} className={`${numCls} text-secondary`}>{fmtMaybePrice(r.close)}</td>
+      return <td key={col.id} className={`${numCls} text-secondary`}>{fmtMaybePrice(r.close, digits)}</td>
     case 'pct':
       return <td key={col.id} className={`${numCls} font-medium ${priceColorClass(r.change_pct)}`}>{fmtPct(r.change_pct)}</td>
     case 'change_amount':
-      return <td key={col.id} className={`${numCls} ${priceColorClass(r.change_amount)}`}>{r.change_amount != null ? fmtPrice(r.change_amount) : '—'}</td>
+      return <td key={col.id} className={`${numCls} ${priceColorClass(r.change_amount)}`}>{fmtMaybePrice(r.change_amount, digits)}</td>
     case 'amplitude':
       return <td key={col.id} className={numCls}>{r.amplitude != null ? `${(r.amplitude * 100).toFixed(2)}%` : '—'}</td>
-    case 'open':         return <td key={col.id} className={numCls}>{fmtMaybePrice(r.open)}</td>
-    case 'high':         return <td key={col.id} className={numCls}>{fmtMaybePrice(r.high)}</td>
-    case 'low':          return <td key={col.id} className={numCls}>{fmtMaybePrice(r.low)}</td>
-    case 'prev_close':   return <td key={col.id} className={numCls}>{fmtMaybePrice(r.prev_close)}</td>
+    case 'open':         return <td key={col.id} className={numCls}>{fmtMaybePrice(r.open, digits)}</td>
+    case 'high':         return <td key={col.id} className={numCls}>{fmtMaybePrice(r.high, digits)}</td>
+    case 'low':          return <td key={col.id} className={numCls}>{fmtMaybePrice(r.low, digits)}</td>
+    case 'prev_close':   return <td key={col.id} className={numCls}>{fmtMaybePrice(r.prev_close, digits)}</td>
     // 涨跌停价 (仅股票有值, ETF/指数后端置 null); A 股口径红涨绿跌
     case 'limit_up_price':
-      return <td key={col.id} className={`${numCls} ${r.limit_up_price != null ? 'text-danger' : ''}`}>{r.limit_up_price != null ? fmtPrice(r.limit_up_price) : '—'}</td>
+      return <td key={col.id} className={`${numCls} ${r.limit_up_price != null ? 'text-danger' : ''}`}>{fmtMaybePrice(r.limit_up_price, digits)}</td>
     case 'limit_down_price':
-      return <td key={col.id} className={`${numCls} ${r.limit_down_price != null ? 'text-bear' : ''}`}>{r.limit_down_price != null ? fmtPrice(r.limit_down_price) : '—'}</td>
+      return <td key={col.id} className={`${numCls} ${r.limit_down_price != null ? 'text-bear' : ''}`}>{fmtMaybePrice(r.limit_down_price, digits)}</td>
     // 成交
     case 'turnover':
       return <td key={col.id} className={numCls}>{r.turnover_rate != null ? `${Number(r.turnover_rate).toFixed(2)}%` : '—'}</td>
@@ -94,13 +103,13 @@ export function renderBuiltinDataCell(r: any, col: ColumnConfig): ReactNode | nu
     case 'annual_vol':
       return <td key={col.id} className={numCls}>{r.annual_vol_20d != null ? fmtPct(r.annual_vol_20d) : '—'}</td>
     // 均线
-    case 'ma5':  return <td key={col.id} className={numCls}>{fmtMaybePrice(r.ma5)}</td>
-    case 'ma10': return <td key={col.id} className={numCls}>{fmtMaybePrice(r.ma10)}</td>
-    case 'ma20': return <td key={col.id} className={numCls}>{fmtMaybePrice(r.ma20)}</td>
-    case 'ma60': return <td key={col.id} className={numCls}>{fmtMaybePrice(r.ma60)}</td>
+    case 'ma5':  return <td key={col.id} className={numCls}>{fmtMaybePrice(r.ma5, digits)}</td>
+    case 'ma10': return <td key={col.id} className={numCls}>{fmtMaybePrice(r.ma10, digits)}</td>
+    case 'ma20': return <td key={col.id} className={numCls}>{fmtMaybePrice(r.ma20, digits)}</td>
+    case 'ma60': return <td key={col.id} className={numCls}>{fmtMaybePrice(r.ma60, digits)}</td>
     // 区间
-    case 'high_60d': return <td key={col.id} className={numCls}>{r.high_60d != null ? fmtPrice(r.high_60d) : '—'}</td>
-    case 'low_60d':  return <td key={col.id} className={numCls}>{r.low_60d != null ? fmtPrice(r.low_60d) : '—'}</td>
+    case 'high_60d': return <td key={col.id} className={numCls}>{fmtMaybePrice(r.high_60d, digits)}</td>
+    case 'low_60d':  return <td key={col.id} className={numCls}>{fmtMaybePrice(r.low_60d, digits)}</td>
     // 技术指标
     case 'rsi6':  return <td key={col.id} className={numCls}><RSIBadge value={r.rsi_6} /></td>
     case 'rsi14': return <td key={col.id} className={numCls}><RSIBadge value={r.rsi_14} /></td>
@@ -114,9 +123,9 @@ export function renderBuiltinDataCell(r: any, col: ColumnConfig): ReactNode | nu
     case 'kdj_k': return <td key={col.id} className={numCls}>{r.kdj_k != null ? r.kdj_k.toFixed(1) : '—'}</td>
     case 'kdj_d': return <td key={col.id} className={numCls}>{r.kdj_d != null ? r.kdj_d.toFixed(1) : '—'}</td>
     case 'kdj_j': return <td key={col.id} className={numCls}>{r.kdj_j != null ? r.kdj_j.toFixed(1) : '—'}</td>
-    case 'boll_upper': return <td key={col.id} className={numCls}>{r.boll_upper != null ? fmtPrice(r.boll_upper) : '—'}</td>
-    case 'boll_lower': return <td key={col.id} className={numCls}>{r.boll_lower != null ? fmtPrice(r.boll_lower) : '—'}</td>
-    case 'atr14':    return <td key={col.id} className={numCls}>{r.atr_14 != null ? fmtPrice(r.atr_14) : '—'}</td>
+    case 'boll_upper': return <td key={col.id} className={numCls}>{fmtMaybePrice(r.boll_upper, digits)}</td>
+    case 'boll_lower': return <td key={col.id} className={numCls}>{fmtMaybePrice(r.boll_lower, digits)}</td>
+    case 'atr14':    return <td key={col.id} className={numCls}>{fmtMaybePrice(r.atr_14, digits)}</td>
     case 'vol_ma5':  return <td key={col.id} className={numCls}>{r.vol_ma5 != null ? fmtBigNum(r.vol_ma5) : '—'}</td>
     case 'vol_ma10': return <td key={col.id} className={numCls}>{r.vol_ma10 != null ? fmtBigNum(r.vol_ma10) : '—'}</td>
     // 动量
@@ -176,6 +185,24 @@ export function renderBuiltinDataCell(r: any, col: ColumnConfig): ReactNode | nu
     default:
       return <td key={col.id} className={`${alignTdClass(col.align)} text-muted`}>—</td>
   }
+}
+
+/** 合成列单元格：按模板拼接引用列的显示值，各引用段沿用被引用列自己的显示规则与着色。
+ *  无引用/空模板的合成列显示 "—"（列还没配完）。 */
+export function renderComputedCell(r: any, col: ColumnConfig, columns: ColumnConfig[]): ReactNode | null {
+  if (col.source.type !== 'computed' || !col.computedConfig) return null
+  const segments = parseComputedTemplate(col.computedConfig)
+  const hasPart = segments.some(s => s.kind === 'part')
+  return (
+    <td key={col.id} className={`${alignTdClass(col.align)} ${NUM_CELL_CLASS}`}>
+      {hasPart ? segments.map((seg, i) => {
+        if (seg.kind === 'text') return <span key={i}>{seg.text}</span>
+        const refCol = columns.find(c => c.id === seg.part.columnId)
+        const resolved = resolveComputedPart(computedPartValue(r, seg.part), refCol)
+        return <span key={i} className={displayToneClass(resolved.tone)}>{resolved.text}</span>
+      }) : <span className="text-muted">—</span>}
+    </td>
+  )
 }
 
 /** 根据列对齐返回 td 基础 class（不含 num 样式） */

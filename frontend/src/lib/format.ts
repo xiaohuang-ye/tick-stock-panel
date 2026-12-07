@@ -5,6 +5,24 @@ export function fmtPrice(v: number | null | undefined, digits = 2): string {
   return v.toFixed(digits)
 }
 
+/** 使用接口给出的资产类型, 不根据证券代码或价格大小猜测报价精度。 */
+export function pricePrecision(assetType?: string | null): 2 | 3 {
+  return assetType === 'etf' ? 3 : 2
+}
+
+export function roundPriceToTick(value: number, assetType?: string | null): number {
+  const scale = 10 ** pricePrecision(assetType)
+  const scaled = value * scale
+  // 消除运算产生的二进制尾差, 让半个报价单位按四舍五入处理。
+  const rounded = Math.round(scaled + Number.EPSILON * Math.max(1, Math.abs(scaled)) * 4) / scale
+  return rounded === 0 ? 0 : rounded
+}
+
+export function fmtAssetPrice(value: number | null | undefined, assetType?: string | null): string {
+  if (value == null || !Number.isFinite(value)) return '—'
+  return roundPriceToTick(value, assetType).toFixed(pricePrecision(assetType))
+}
+
 export function fmtPct(v: number | null | undefined, digits = 2): string {
   if (v == null || Number.isNaN(v)) return '—'
   const sign = v > 0 ? '+' : ''
@@ -27,10 +45,12 @@ export function priceColorClass(v: number | null | undefined): string {
 }
 
 export function fmtBigNum(v: number | null | undefined): string {
-  if (v == null || Number.isNaN(v)) return '—'
-  if (v >= 1_000_000_000_000) return `${(v / 1_000_000_000_000).toFixed(2)}万亿`
-  if (v >= 100_000_000) return `${(v / 100_000_000).toFixed(2)}亿`
-  if (v >= 10_000) return `${(v / 10_000).toFixed(0)}万`
+  if (v == null || !Number.isFinite(v)) return '—'
+  const sign = v < 0 ? '-' : ''
+  const a = Math.abs(v)
+  if (a >= 1_000_000_000_000) return `${sign}${(a / 1_000_000_000_000).toFixed(2)}万亿`
+  if (a >= 100_000_000) return `${sign}${(a / 100_000_000).toFixed(2)}亿`
+  if (a >= 10_000) return `${sign}${(a / 10_000).toFixed(0)}万`
   return v.toFixed(0)
 }
 

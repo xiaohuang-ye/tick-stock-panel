@@ -14,8 +14,8 @@ from typing import Any
 
 import polars as pl
 
+from app.data_providers.capability_set import Cap, CapabilitySet
 from app.services.fs_utils import atomic_write_parquet
-from app.tickflow.capabilities import Cap, CapabilitySet
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +36,7 @@ def _get_symbols(data_dir: Path) -> list[str]:
     if not inst_path.exists():
         return []
     try:
-        df = pl.read_parquet(inst_path, columns=["symbol"])
+        df = pl.read_parquet(inst_path, glob=False, columns=["symbol"])
         return df["symbol"].to_list()
     except Exception as e:
         logger.warning("读取 instruments 失败: %s", e)
@@ -77,8 +77,8 @@ def _fetch_table(
 
     # 自定义数据源分流
     if is_custom:
-        from app.services import preferences
         from app.data_providers import custom as custom_sources
+        from app.services import preferences
         try:
             provider = custom_sources.get_provider(preferences.get_financial_provider())
             df = provider.get_financials(table, symbols, latest_only=latest_only)
@@ -302,7 +302,7 @@ def get_financial_df(data_dir: Path, table: str) -> pl.DataFrame:
     if not path.exists():
         return pl.DataFrame()
     try:
-        return pl.read_parquet(path)
+        return pl.read_parquet(path, glob=False)
     except Exception as e:
         logger.warning("读取 financials/%s 失败: %s", table, e)
         return pl.DataFrame()
